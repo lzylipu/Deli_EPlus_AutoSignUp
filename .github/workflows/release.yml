@@ -1,7 +1,7 @@
 name: Build & Release
 
 # 每次 push 到 main 都构建并发布便携 zip（有改动就出新包，无需提交信息带版本号）。
-# 标签 = pyproject 版本号 + 短 SHA（如 v1.4.2-2126ce1），每次 push 一个新 Release。
+# 标签 = pyproject 版本号（如 v1.5.0），版本号顺延即出新包。
 on:
   push:
     branches: [main]
@@ -25,8 +25,7 @@ jobs:
         shell: bash
         run: |
           VER=$(grep -oP '(?<=^version = ")[^"]+' pyproject.toml)
-          SHORT_SHA=${GITHUB_SHA::7}
-          TAG="v${VER}-${SHORT_SHA}"
+          TAG="v${VER}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python
