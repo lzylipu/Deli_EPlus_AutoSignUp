@@ -306,21 +306,20 @@ def test_close_result_popup_taps_x_when_popup_present(monkeypatch):
     assert ratio_taps[0][2] == signup.POPUP_CLOSE_Y_RATIO
 
 
-def test_confirm_punch_result_fails_when_punch_button_still_on_screen(monkeypatch):
-    """打卡后既无成功页、打卡按钮又还在屏上 = 打卡没生效，必须报失败。"""
+def test_confirm_punch_result_no_result_page_does_nothing(monkeypatch):
+    """点完打卡确认后瞬间回到打卡页：识别不到成功页时不做任何操作（不点叉、不报失败）。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
     monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 0.3)
-    with pytest.raises(DeviceError) as exc:
-        _bare_flow()._confirm_punch_result(device)
-    assert "打卡" in str(exc.value)
+    assert _bare_flow()._confirm_punch_result(device) is False
+    assert device.calls == []  # 盲点叉/其它动作一个都不许有
 
 
-def test_confirm_punch_result_accepts_when_punch_button_gone(monkeypatch):
-    """打卡后成功页没抓到、但打卡按钮已不在屏上 = App 已受理，按成功放行。"""
-    # 屏上只剩状态文案和导航，没有打卡按钮也没有成功页
+def test_confirm_punch_result_no_result_page_without_punch_button(monkeypatch):
+    """即使打卡按钮不在屏上，识别不到成功页也照样不动手、不猜测。"""
     device = ScriptedDevice({IN_RANGE, MINE_TAB})
     monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 0.3)
-    _bare_flow()._confirm_punch_result(device)  # 不抛异常即通过
+    assert _bare_flow()._confirm_punch_result(device) is False
+    assert device.calls == []
 
 
 def test_confirm_catches_flash_result_page(monkeypatch):

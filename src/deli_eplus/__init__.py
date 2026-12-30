@@ -7,7 +7,7 @@
 """
 
 APP_NAME = "得力E+ 自动签到"
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 AUTHOR = "xinbaji"
 REPO_URL = "https://github.com/xinbaji/Deli_EPlus_AutoSignUp"
 

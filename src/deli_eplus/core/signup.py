@@ -459,44 +459,48 @@ class SignupFlow:
             )
             time.sleep(SECOND_PUNCH_DELAY)
             self._manual_punch(device)
-            self._confirm_punch_result(device)
-            self._log.success("打卡成功（自动打卡已确认 + 手动二次打卡补一枪）")
+            if self._confirm_punch_result(device):
+                self._log.success("打卡成功（自动打卡已确认 + 手动二次打卡补一枪）")
+            else:
+                self._log.info(
+                    "二次打卡完成（成功页未抓到，未做任何操作，继续下一账号）"
+                )
         else:
             # 「打卡成功」不在屏 = App 没有自动打卡：不碰叉，直接手动打卡。
             self._log.info("未见自动打卡结果页，直接手动打卡")
             self._manual_punch(device)
-            self._confirm_punch_result(device)
-            self._log.success("打卡成功（手动打卡已确认）")
+            if self._confirm_punch_result(device):
+                self._log.success("打卡成功（手动打卡已确认）")
+            else:
+                self._log.info(
+                    "手动打卡完成（成功页未抓到，未做任何操作，继续下一账号）"
+                )
 
     def _confirm_punch_result(
         self, device: AndroidDevice, timeout: float = RESULT_CONFIRM_TIMEOUT
-    ) -> None:
-        """打卡后的结果确认（自动/手动两路共用）。
+    ) -> bool:
+        """打卡后的结果确认：只在真的识别到「打卡成功」时才标记成功。
 
-        成功页弹出后零点几秒就被 App 自动关闭（2026-12-31 实测），
-        固定延时后的单次识别必漏——点完确认**立刻**开始连续轮询
-        （0.1 秒一次），成功页在屏的任何一瞬间都能抓到，抓到即关叉。
-        超时未抓到的兜底：中央打卡按钮已不在屏上 = App 已受理打卡
-        （界面离开打卡态），按成功放行并告警；按钮仍在屏上则打卡
-        没生效，报失败。
+        实测（2026-12-31）：点完打卡确认后界面瞬间回到打卡页，成功页
+        不一定出现 / 只闪一下就没了。用户定稿：
+        - 识别到 → 标记打卡成功（复检仍在屏才点叉关闭）
+        - 识别不到 → **不做任何操作**（不点叉、不猜测、不报失败），继续后续流程；
+          打卡页左上角是三道杠，盲点叉会误触。
+        所以立刻高频轮询（0.1 秒一次）去抓那一瞬，超时不抛异常。
         """
         self._log.info("等待打卡成功页（连续抓取，最多 %g 秒）…", timeout)
         try:
             device.wait_any(POPUP_MARKERS, timeout=timeout, poll=RESULT_CONFIRM_POLL)
-            self._log.info("打卡成功页已确认（标志文字在屏）")
-            self._close_result_popup(device)
-            return
         except ElementTimeoutError:
-            pass
-        if not any(device.exists(s) for s in PUNCH_TEXTS):
-            self._log.warning(
-                "成功页未抓到（可能一闪而过），但中央打卡按钮已不在屏上"
-                "（界面已离开打卡态），判定为打卡已被 App 受理"
+            self._log.info(
+                "未识别到打卡成功页（可能一闪而过），不做任何操作，继续下一账号"
             )
-            return
-        raise DeviceError(
-            "打卡后未见成功页且打卡按钮仍在屏上：打卡可能未成功，请人工核对"
-        )
+            return False
+        self._log.info("打卡成功页已确认（标志文字在屏）")
+        # 复检仍在屏才点叉：轮询命中后页面可能已瞬间退回打卡页，盲点会误触三道杠
+        if any(device.exists(m) for m in POPUP_MARKERS):
+            self._close_result_popup(device)
+        return True
 
     def _manual_punch(self, device: AndroidDevice, timeout: float = 15) -> None:
         """点中央打卡按钮（精确文字），以确认大按钮出现后点下为准。
