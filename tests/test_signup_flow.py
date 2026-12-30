@@ -236,9 +236,7 @@ def test_full_flow_order_and_events(monkeypatch):
 
 def test_double_insurance_close_popup_then_second_punch(monkeypatch):
     """双保险：登录进打卡页后先点左上角叉关自动弹窗（坐标），再点中央打卡按钮。"""
-    device, flow, _, _ = make_flow(
-        monkeypatch, set(LOGIN_PAGE), punch_transitions()
-    )
+    device, flow, _, _ = make_flow(monkeypatch, set(LOGIN_PAGE), punch_transitions())
     ok = flow.run()
 
     assert ok is True

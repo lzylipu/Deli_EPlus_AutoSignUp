@@ -259,7 +259,9 @@ class AndroidDevice:
         x = int(info["width"] * x_ratio)
         y = int(info["height"] * y_ratio)
         device.click(x, y)
-        self._log.debug("比例坐标点击: (%.3f, %.3f) -> (%d, %d)", x_ratio, y_ratio, x, y)
+        self._log.debug(
+            "比例坐标点击: (%.3f, %.3f) -> (%d, %d)", x_ratio, y_ratio, x, y
+        )
 
     def click(self, selector: Selector, timeout: float = 15) -> Element:
         element = self.find(selector, timeout=timeout)
