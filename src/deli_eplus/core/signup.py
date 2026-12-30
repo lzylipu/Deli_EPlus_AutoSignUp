@@ -396,7 +396,7 @@ class SignupFlow:
                     "（已在打卡/不在打卡/定位中均未出现）：请人工确认 App 界面"
                 )
 
-    def _punch(self, device: AndroidDevice) -> None:
+    def _punch(self, device: AndroidDevice) -> str:
         """打卡主流程：位置判定 → 自动弹窗/手动打卡 → 结果页确认 → 双保险。"""
         self._check_stop()
         deadline = time.monotonic() + PUNCH_TIMEOUT
