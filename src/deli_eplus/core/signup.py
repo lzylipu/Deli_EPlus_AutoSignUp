@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -100,9 +101,11 @@ REFRESH_BUTTON = _text("刷新")
 PUNCH_TEXTS = (_text("上班打卡"), _text("下班打卡"), _text("更新打卡"))
 # 打卡确认大按钮
 PUNCH_CONFIRM = "//android.widget.ImageButton"
-# 打卡结果弹窗标志文字（打卡成功页：标题 + 底部考勤记录链接）
-POPUP_SUCCESS = _contains("打卡成功")
-POPUP_RECORD = _text("考勤记录")
+# 打卡结果页标志文字（打卡成功页：标题 + 底部考勤记录链接）。
+# 用任意控件模糊匹配：结果页标题可能是 ImageView/大字号自定义控件，
+# 锁 TextView 或精确匹配会在真实机上判否（2026-12-30 19:30 实测事故）
+POPUP_SUCCESS = _contains_any("打卡成功")
+POPUP_RECORD = _contains_any("考勤记录")
 POPUP_MARKERS = (POPUP_SUCCESS, POPUP_RECORD)
 
 # 登录页候选：广告(跳过) / 已登录(我的) / 目标(登录)
@@ -131,6 +134,7 @@ POPUP_CLOSE_Y_RATIO = 0.086  # 相对屏幕高的比例
 # 第二次手动打卡前等待秒数（App 连续打卡有间隔，用户要求 20 秒）
 SECOND_PUNCH_DELAY = 20.0
 RESULT_POPUP_TIMEOUT = 20.0  # 手动打卡后等待结果页标志文字出现的时限
+RESULT_POPUP_POLL = 0.2  # 结果页轮询间隔——成功页会快速自动消失，必须抓得快
 
 
 class SignupFlow:
@@ -301,29 +305,52 @@ class SignupFlow:
         device.type_text(PHONE_INPUT, phone)
         device.type_text(PASSWORD_INPUT, password)
         # 登录点击可能被切换动画吞掉：不再以「同意并继续」为成功标志（本单位
-        # App 登录后没有该弹窗、也没有「智能考勤」中间页），直接以打卡页状态
-        # 文案出现为准——见 IN_RANGE 前每轮补点登录按钮。主页渲染慢时这里
-        # 超时不报错，交给 _wait_home 的 60 秒预算继续等。
-        try:
-            device.click_until(
-                LOGIN_BUTTON,
-                IN_RANGE,
-                timeout=30,
-                on_round=lambda: self._dismiss_popup(device),
-            )
-        except DeviceError as e:
-            self._log.info("登录后打卡页尚未出现（%s），继续等待…", e)
+        # App 登录后没有该弹窗、也没有「智能考勤」中间页），以主页任一状态
+        # 文案出现为准（已在打卡/不在打卡/定位中/「我的」tab）。注意不能等
+        # 单个选择器——主页首屏常显示「打卡位置内/不在打卡」而非「已在打卡」，
+        # 等错判据会白等满预算（2026-12-30 19:29 实测）。主页渲染慢时超时
+        # 不报错，交给 _wait_home 的 60 秒预算继续等。
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            self._check_stop()
+            self._dismiss_popup(device)
+            if any(device.exists(s) for s in (*HOME_CANDIDATES, MINE_TAB)):
+                self._log.info("主页已出现")
+                break
+            # 结果页盖在主页上（换号后 App 直接弹「打卡成功」）：主页已在底下，
+            # 不必干等，交给 _wait_home 的弹窗处理关掉它
+            if any(device.exists(m) for m in POPUP_MARKERS):
+                self._log.info("结果页已盖住主页，交给弹窗处理")
+                break
+            try:
+                device.click(LOGIN_BUTTON, timeout=2.0)
+            except ElementTimeoutError:
+                pass
+            except DeviceError as e:
+                self._log.debug("补点登录按钮失败（忽略）: %s", e)
+            time.sleep(0.3)
+        else:
+            self._log.info("登录后 30 秒主页标志未出现，继续等待（_wait_home 兜底）…")
 
-        # 登录后、进入主页前设置虚拟定位，确保考勤页面读到正确位置
-        device.set_location(
-            float(self._location.get("latitude", 45.0)),
-            float(self._location.get("longitude", 45.0)),
-        )
-        # 登录后直接等打卡页出现（四种状态文案任一在屏即就绪）。
-        # 期间可能冒出权限/公告弹窗（dump 只返回最上层窗口），每轮先清遮挡弹窗。
+        # 主页一出现立刻注入虚拟定位——必须在 App 发起首次定位请求之前
+        # （2026-12-30 实测：注入晚了 App 已按真实位置取过一次，页面停在
+        # 「不在打卡」，点刷新也未必拉回来）
+        self._inject_location(device)
+
+        # 等打卡页就绪（四种状态文案任一在屏）。期间可能冒出权限/公告弹窗
+        # （dump 只返回最上层窗口），每轮先清遮挡弹窗。
         self._wait_home(device)
         self._punch(device)
         self._logout(device)
+
+    def _inject_location(self, device: AndroidDevice) -> None:
+        try:
+            device.set_location(
+                float(self._location.get("latitude", 45.0)),
+                float(self._location.get("longitude", 45.0)),
+            )
+        except DeviceError as e:
+            self._log.warning("虚拟定位注入失败（继续，等打卡页内重试）: %s", e)
 
     def _wait_home(self, device: AndroidDevice) -> None:
         """登录后等待打卡页出现（放弃原「智能考勤」中间页判定）。
@@ -468,20 +495,31 @@ class SignupFlow:
     def _await_result_popup(
         self, device: AndroidDevice, timeout: float = RESULT_POPUP_TIMEOUT
     ) -> None:
-        """等待打卡结果页标志文字出现——打卡成功的唯一判据。
+        """等待打卡结果页标志文字出现——打卡成功的判据。
 
-        不识别时间，只认「打卡成功/考勤记录」在屏。超时报错（打卡可能
-        未成功，人工核对），绝不静默当成功。
+        成功页可能几秒内自动消失（2026-12-30 19:30 实测：确认点击后结果页
+        一闪而过回主页），轮询必须快；20 秒内没抓到标志文字时兜底判定：
+        若中央打卡按钮已不在屏上（App 接受打卡后按钮状态改变），按打卡成功
+        放行并告警；按钮仍在屏上则打卡确实没生效，报失败。
         """
         self._log.info("等待打卡结果页出现…")
         try:
-            device.wait_any(POPUP_MARKERS, timeout=timeout, poll=0.5)
+            device.wait_any(POPUP_MARKERS, timeout=timeout, poll=RESULT_POPUP_POLL)
             self._log.info("打卡结果页已出现（标志文字确认）")
-        except ElementTimeoutError as e:
-            raise DeviceError(
-                f"打卡后 {timeout:g} 秒内未见结果页（打卡成功/考勤记录均未出现）："
-                "打卡可能未成功，请人工核对"
-            ) from e
+            return
+        except ElementTimeoutError:
+            pass
+        # 兜底：打卡按钮不在屏上 = 界面已离开打卡态，视为打卡已被 App 受理
+        if not any(device.exists(s) for s in PUNCH_TEXTS):
+            self._log.warning(
+                "结果页标志未抓到（成功页可能一闪而过），"
+                "但中央打卡按钮已不在屏上，判定为打卡已被受理"
+            )
+            return
+        raise DeviceError(
+            f"打卡后 {timeout:g} 秒内未见结果页且打卡按钮仍在屏上："
+            "打卡可能未成功，请人工核对"
+        )
 
     def _close_result_popup(self, device: AndroidDevice) -> bool:
         """关闭打卡结果弹窗——先确认标志文字在屏上再动，绝不盲点。返回是否处理过。
@@ -522,12 +560,33 @@ class SignupFlow:
         - 我的 -> 设置：以"设置"出现为准，无效就再点；
         - 露出退出登录：先直接找（多数情况动画结束后直接可见），不行再上滑；
         - 点退出登录：以「确定」弹窗出现为准，没弹就再点。
+        每轮先看是否已在登录页——「账号已失效」弹窗被后台线程点掉后直接
+        回到登录页，此时退出流程没有意义，立刻收工（2026-12-30 实测：
+        不检查会空等 15 秒报「退出登录未完成」）。
         """
         self._check_stop()
-        # 我的 tab -> 出现「设置」入口（点击被吞则重试）
-        device.click_until(MINE_TAB, SETTINGS_ITEM, timeout=15)
-        # 进入设置页
-        device.click(SETTINGS_ITEM, timeout=8)
+        deadline = time.monotonic() + 15
+        entered_settings = False
+        while time.monotonic() < deadline:
+            self._check_stop()
+            if device.exists(LOGIN_BUTTON):
+                self._log.info("已在登录页（无需退出，可能被失效弹窗重置）")
+                return
+            self._dismiss_popup(device)
+            try:
+                device.find(SETTINGS_ITEM, timeout=2.0, poll=0.3)
+                self._log.info("已进入设置页")
+                device.click(SETTINGS_ITEM, timeout=8)
+                entered_settings = True
+                break
+            except ElementTimeoutError:
+                # 设置没出现：可能还停在主页，补点「我的」tab
+                with contextlib.suppress(DeviceError):
+                    device.click(MINE_TAB, timeout=2.0)
+        if not entered_settings:
+            raise DeviceError(
+                "15 秒内未能进入设置页（退出登录失败）：请人工确认 App 界面"
+            )
         self._reveal_logout(device)
         self._tap_logout_confirmed(device)
 

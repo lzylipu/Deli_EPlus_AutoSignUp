@@ -372,7 +372,8 @@ class AndroidDevice:
     def type_text(self, selector: Selector, text: str, timeout: float = 15) -> None:
         element = self.find(selector, timeout=timeout)
         element.clear_and_type(text)
-        self._log.debug("输入文本: %s -> %s（%d 字符）", selector, text, len(text))
+        # 不打印 text 内容——账号密码会随日志落盘（2026-12-30 用户提醒）
+        self._log.debug("输入文本: %s（%d 字符）", selector, len(text))
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration: float = 0.2) -> None:
         device = self._require_connected()
