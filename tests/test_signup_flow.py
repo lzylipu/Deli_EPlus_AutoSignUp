@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 import deli_eplus.core.signup as signup
@@ -205,7 +207,7 @@ def make_flow(
         # 双保险的固定等待在剧本测试里压缩，避免真实 sleep 拖慢测试
         monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
         monkeypatch.setattr(signup, "SECOND_PUNCH_DELAY", 0.01)
-        monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
+        monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 0.3)
     device = ScriptedDevice(screen, transitions)
     account_events: list[tuple] = []
     run_events = run_events if run_events is not None else []
@@ -237,15 +239,15 @@ def test_full_flow_order_and_events(monkeypatch):
     assert ("type", PHONE_INPUT, "13800001111") in calls
     assert ("type", PASSWORD_INPUT, "pw") in calls
     assert ("location", 31.2, 121.4) in calls
-    # 阶段顺序：登录 → 定位 → 打卡确认 → 关叉 → 退出登录
-    login_index = calls.index(("type", PHONE_INPUT, "13800001111"))
+    # 阶段顺序：进桌面先注入定位 → 登录 → 打卡确认 → 关叉 → 退出登录
     location_index = calls.index(("location", 31.2, 121.4))
+    login_index = calls.index(("type", PHONE_INPUT, "13800001111"))
     punch_index = calls.index(("click", PUNCH_CONFIRM))
     close_index = calls.index(
         ("tap_ratio", signup.POPUP_CLOSE_X_RATIO, signup.POPUP_CLOSE_Y_RATIO)
     )
     logout_index = calls.index(("click", LOGOUT_ITEM))
-    assert login_index < location_index < punch_index < close_index < logout_index
+    assert location_index < login_index < punch_index < close_index < logout_index
     assert account_events[-1][1] == "done"
     assert run_events[-1][0] == "finished"
     assert "1/1" in run_events[-1][1]
@@ -307,7 +309,7 @@ def test_close_result_popup_taps_x_when_popup_present(monkeypatch):
 def test_confirm_punch_result_fails_when_punch_button_still_on_screen(monkeypatch):
     """打卡后既无成功页、打卡按钮又还在屏上 = 打卡没生效，必须报失败。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
-    monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
+    monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 0.3)
     with pytest.raises(DeviceError) as exc:
         _bare_flow()._confirm_punch_result(device)
     assert "打卡" in str(exc.value)
@@ -317,8 +319,32 @@ def test_confirm_punch_result_accepts_when_punch_button_gone(monkeypatch):
     """打卡后成功页没抓到、但打卡按钮已不在屏上 = App 已受理，按成功放行。"""
     # 屏上只剩状态文案和导航，没有打卡按钮也没有成功页
     device = ScriptedDevice({IN_RANGE, MINE_TAB})
-    monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
+    monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 0.3)
     _bare_flow()._confirm_punch_result(device)  # 不抛异常即通过
+
+
+def test_confirm_catches_flash_result_page(monkeypatch):
+    """成功页零点几秒即被 App 自动关闭：连续轮询必须抓到那一瞬。
+
+    剧本：成功页只出现 0.5 秒（计时器后自动消失）——轮询窗口内
+    _confirm_punch_result 必须命中标志文字并走关叉路径。
+    """
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    monkeypatch.setattr(signup, "RESULT_CONFIRM_TIMEOUT", 5.0)
+    flow = _bare_flow()
+
+    def flash_popup():
+        device.screen.add(signup.POPUP_SUCCESS)
+        timer = threading.Timer(
+            0.5, lambda: device.screen.discard(signup.POPUP_SUCCESS)
+        )
+        timer.daemon = True
+        timer.start()
+
+    flash_popup()
+    flow._confirm_punch_result(device)  # 轮询期间命中即通过，不抛异常
+
+    assert any(c[0] == "tap_ratio" for c in device.calls)  # 关叉确实执行了
 
 
 def test_wait_home_closes_blocking_result_popup(monkeypatch):

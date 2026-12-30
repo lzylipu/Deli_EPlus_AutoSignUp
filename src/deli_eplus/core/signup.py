@@ -134,7 +134,10 @@ POPUP_CLOSE_X_RATIO = 0.055  # 相对屏幕宽的比例
 POPUP_CLOSE_Y_RATIO = 0.086  # 相对屏幕高的比例
 # 第二次手动打卡前等待秒数（App 连续打卡有间隔，用户要求 20 秒）
 SECOND_PUNCH_DELAY = 20.0
-RESULT_CONFIRM_WAIT = 1.5  # 打卡后等结果页弹出的秒数（用户定稿 1~2 秒）
+# 打卡成功页确认：弹出后零点几秒即被 App 自动关闭（2026-12-31 实测），
+# 必须点完确认立刻高频轮询，抓到任何一瞬即算确认
+RESULT_CONFIRM_TIMEOUT = 8.0  # 连续抓取窗口
+RESULT_CONFIRM_POLL = 0.1  # 轮询间隔
 
 
 class SignupFlow:
@@ -244,6 +247,11 @@ class SignupFlow:
         self._check_stop()
         self._log.info("启动模拟器（实例 %s）…", self._emulator_num)
         device.start_emulator()
+        # 进桌面先注入虚拟定位再打开 App（用户定稿 2026-12-31）：
+        # App 首次定位请求发生在启动早期，开 App 前注入保证首次就读到考勤点
+        # 坐标；所有账号共用这一个定位，无需重复注入。
+        self._log.info("注入虚拟定位（所有账号共用）…")
+        self._inject_location(device)
         # App 首次打开可能弹「账号已失效，请重新登录」：后台线程盯着，出现即点掉
         self._start_expired_watcher(device)
         self._log.info("打开得力E+ …")
@@ -460,22 +468,29 @@ class SignupFlow:
             self._confirm_punch_result(device)
             self._log.success("打卡成功（手动打卡已确认）")
 
-    def _confirm_punch_result(self, device: AndroidDevice) -> None:
+    def _confirm_punch_result(
+        self, device: AndroidDevice, timeout: float = RESULT_CONFIRM_TIMEOUT
+    ) -> None:
         """打卡后的结果确认（自动/手动两路共用）。
 
-        等 1.5 秒（结果页弹出时间）后识别「打卡成功」：
-        - 在屏：关掉结果页，打卡确认完成；
-        - 不在屏：兜底——中央打卡按钮已不在屏上 = App 已受理打卡（界面离开
-          打卡态），按成功放行并告警；按钮仍在屏上则打卡没生效，报失败。
+        成功页弹出后零点几秒就被 App 自动关闭（2026-12-31 实测），
+        固定延时后的单次识别必漏——点完确认**立刻**开始连续轮询
+        （0.1 秒一次），成功页在屏的任何一瞬间都能抓到，抓到即关叉。
+        超时未抓到的兜底：中央打卡按钮已不在屏上 = App 已受理打卡
+        （界面离开打卡态），按成功放行并告警；按钮仍在屏上则打卡
+        没生效，报失败。
         """
-        time.sleep(RESULT_CONFIRM_WAIT)
-        if any(device.exists(m) for m in POPUP_MARKERS):
+        self._log.info("等待打卡成功页（连续抓取，最多 %g 秒）…", timeout)
+        try:
+            device.wait_any(POPUP_MARKERS, timeout=timeout, poll=RESULT_CONFIRM_POLL)
             self._log.info("打卡成功页已确认（标志文字在屏）")
             self._close_result_popup(device)
             return
+        except ElementTimeoutError:
+            pass
         if not any(device.exists(s) for s in PUNCH_TEXTS):
             self._log.warning(
-                "打卡成功页未出现，但中央打卡按钮已不在屏上"
+                "成功页未抓到（可能一闪而过），但中央打卡按钮已不在屏上"
                 "（界面已离开打卡态），判定为打卡已被 App 受理"
             )
             return
