@@ -252,6 +252,15 @@ class AndroidDevice:
 
     # ---------- 动作 ----------
 
+    def tap_ratio(self, x_ratio: float, y_ratio: float) -> None:
+        """按屏幕比例坐标点击（不依赖元素树，用于无文字的图形按钮如左上角叉）。"""
+        device = self._require_connected()
+        info = device.window_size()
+        x = int(info["width"] * x_ratio)
+        y = int(info["height"] * y_ratio)
+        device.click(x, y)
+        self._log.debug("比例坐标点击: (%.3f, %.3f) -> (%d, %d)", x_ratio, y_ratio, x, y)
+
     def click(self, selector: Selector, timeout: float = 15) -> Element:
         element = self.find(selector, timeout=timeout)
         element.click()

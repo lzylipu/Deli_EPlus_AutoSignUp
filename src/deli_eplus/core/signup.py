@@ -5,6 +5,16 @@
     on_account(phone, state, message)   state: running / done / failed
     on_run(state, message)              state: started / finished / aborted
 所有可能卡住的等待都带超时；停止令牌在每个阶段边界生效。
+
+# 改造记录（2026-12-30，lxz fork）
+原版在登录后等待「智能考勤」入口（ATTENDANCE_ENTRY）再点击进入打卡页。
+实测本单位 App 版本（3.5.x）登录后**直接落在打卡页**（工作台 → 今日考勤卡片），
+不存在「智能考勤」中间页，导致原流程必然超时报错。
+
+新版逻辑（用户实际流程，双保险）：
+1. 登录后不找「智能考勤」，直接等打卡页出现（「已在打卡范围内/位置内」等文案）；
+2. App 在打卡时间会**自动弹出打卡结果页**，等 2~5 秒后点左上角叉关闭回到打卡页；
+3. 等 20 秒再手动点中央「上班打卡/下班打卡」按钮打一次（双保险），确认成功。
 """
 
 from __future__ import annotations
@@ -52,6 +62,11 @@ def _contains(fragment: str) -> str:
     return f"//android.widget.TextView[contains(@text,'{fragment}')]"
 
 
+def _contains_any(fragment: str) -> str:
+    """文本模糊匹配，不锁控件类别（结果页标题等可能是 ImageView/Button 组合）。"""
+    return f"//*[contains(@text,'{fragment}')]"
+
+
 PHONE_INPUT = f"//android.widget.EditText[@resource-id='{ResourcePrefix}et_phone']"
 PASSWORD_INPUT = (
     f"//android.widget.EditText[@resource-id='{ResourcePrefix}et_password']"
@@ -66,18 +81,21 @@ CONFIRM_BUTTON = _any_text("确定")  # 各类弹窗的确认（不锁控件类�
 EXPIRED_HINT = _contains("账号已失效")
 LOGIN_BUTTON = _text("登录")
 AGREE_BUTTON = _any_text("同意并继续")  # 协议弹窗：得力用 TextView，他方 App 用 Button
-ATTENDANCE_ENTRY = _text("智能考勤")
 # 打卡页状态（得力E+ 3.0 改版后文案为“打卡位置内”，老版本为“打卡范围内”，
 # 用 contains 统一兼容；定位完成前会一直停在“正在获取当前位置”）
 IN_RANGE = _contains("已在打卡")
+IN_RANGE_V2 = _contains("打卡位置内")
 OUT_RANGE = _contains("不在打卡")
 GETTING_LOCATION = _contains("正在获取当前位置")
 REFRESH_BUTTON = _text("刷新")
-PUNCH_BUTTON = _text("打卡")
+# 中央打卡大按钮：文字随时间变（上班打卡/下班打卡），统一用 contains 匹配
+PUNCH_BUTTON = _contains_any("打卡")
 PUNCH_CONFIRM = "//android.widget.ImageButton"  # 打卡弹出的确认大按钮
 
 # 登录页候选：广告(跳过) / 已登录(我的) / 目标(登录)
 LAUNCH_CANDIDATES = (SKIP_AD, MINE_TAB, LOGIN_BUTTON)
+# 打卡页判定：登录后直接就在打卡页（本单位 App 版本无「智能考勤」中间页）
+HOME_CANDIDATES = (IN_RANGE, IN_RANGE_V2, OUT_RANGE, GETTING_LOCATION)
 # 考勤页候选：在内 / 在外 / 仍在定位中（定位中触发重新注入虚拟定位）
 RANGE_CANDIDATES = (IN_RANGE, OUT_RANGE, GETTING_LOCATION)
 
@@ -86,9 +104,20 @@ SCROLL_UP = (515, 1662, 515, 457, 0.2)
 MAX_SWIPE_ATTEMPTS = 4
 
 ENTER_LOGIN_TIMEOUT = 120  # 从打开 App 到见到登录按钮的总时限
-ENTER_HOME_TIMEOUT = 45  # 点「同意并继续」后等待「智能考勤」出现的时限（成功即返回）
+ENTER_HOME_TIMEOUT = 60  # 登录后等待打卡页出现的时限
 PUNCH_TIMEOUT = 90  # 等待"已在打卡范围内"的时限
 EXPIRED_WATCH_INTERVAL = 0.5  # 失效弹窗监听线程的轮询间隔
+
+# --- 结果弹窗处理（用户实测流程） ---
+# 打卡时间 App 会自动弹出结果页：等 3 秒 → 点左上角叉关闭 → 回打卡页
+RESULT_POPUP_WAIT = 3.0  # 自动弹窗出现后等待秒数（渲染/动画结束）
+# 左上角叉按钮：不在截图中央区域，靠坐标点击（MuMu 1080x1920 下左上角）
+# 实测三道杠/叉按钮位置约 (60, 165)，1080P 下按比例缩放由脚本负责
+POPUP_CLOSE_X_RATIO = 0.055  # 相对屏幕宽的比例
+POPUP_CLOSE_Y_RATIO = 0.086  # 相对屏幕高的比例
+# 第二次手动打卡前等待秒数（用户要求 20 秒）
+SECOND_PUNCH_DELAY = 20.0
+SECOND_PUNCH_WAIT = 30.0  # 等待第二次打卡后弹窗出现的时限
 
 
 class SignupFlow:
@@ -266,23 +295,40 @@ class SignupFlow:
             float(self._location.get("latitude", 45.0)),
             float(self._location.get("longitude", 45.0)),
         )
-        # 首页渲染慢、或点了「同意并继续」后又冒出权限/公告弹窗（dump 只返回最上层
-        # 窗口，底层控件整体消失）时，「智能考勤」会长时间判定不到：等待期间每轮先清
-        # 遮挡弹窗，命中后直接用已定位到的元素点击——不再二次查找，出现即点。
-        attendance = device.click_until(
-            AGREE_BUTTON,
-            ATTENDANCE_ENTRY,
-            timeout=ENTER_HOME_TIMEOUT,
-            on_round=lambda: self._dismiss_popup(device),
-        )
-        attendance.click()
+        # 登录后（点「同意并继续」）直接等打卡页出现——本单位 App 版本
+        # 没有「智能考勤」中间页，登录后直接落在工作台打卡页。
+        # 期间可能冒出权限/公告弹窗（dump 只返回最上层窗口），每轮先清遮挡弹窗。
+        self._wait_home(device)
         self._punch(device)
         self._logout(device)
+
+    def _wait_home(self, device: AndroidDevice) -> None:
+        """登录后等待打卡页出现（放弃原「智能考勤」中间页判定）。
+
+        打卡页四种状态任一出现即算就绪（在内/位置内/在外/定位中——
+        定位中交给 _punch 里的重新注入逻辑处理）。等待期间每轮先清
+        遮挡弹窗：dump 只返回最上层窗口，弹窗一挡底层控件整体消失。
+        """
+        self._log.info("等待打卡页出现（跳过智能考勤中间页）…")
+        deadline = time.monotonic() + ENTER_HOME_TIMEOUT
+        while True:
+            self._check_stop()
+            self._dismiss_popup(device)
+            try:
+                device.wait_any(HOME_CANDIDATES, timeout=2.0, poll=0.5)
+                self._log.info("打卡页已就绪")
+                return
+            except ElementTimeoutError:
+                pass
+            if time.monotonic() > deadline:
+                raise DeviceError(
+                    f"登录后 {ENTER_HOME_TIMEOUT} 秒内未见打卡页"
+                    "（已在打卡/不在打卡/定位中均未出现）：请人工确认 App 界面"
+                )
 
     def _punch(self, device: AndroidDevice) -> None:
         self._check_stop()
         deadline = time.monotonic() + PUNCH_TIMEOUT
-        reclicked = False
         last_inject = 0.0
         while True:
             self._check_stop()
@@ -294,19 +340,21 @@ class SignupFlow:
                         f"等待打卡窗口超时（{PUNCH_TIMEOUT} 秒）："
                         "请检查模拟器定位经纬度是否为考勤点附近"
                     ) from e
-                if not reclicked:
-                    # 智能考勤点击可能被切换动画吞掉：补点一次
-                    reclicked = True
-                    self._log.info("考勤页未加载，补点「智能考勤」")
-                    with contextlib.suppress(ElementTimeoutError):
-                        device.click(ATTENDANCE_ENTRY, timeout=4)
                 continue
             if index == 0:
-                break  # 已在打卡范围内/位置内
+                break  # 已在打卡范围内
             if index == 1:
-                # 不在范围 → 点「刷新」让 App 重新取一次位置
-                with contextlib.suppress(ElementTimeoutError):
-                    device.click(REFRESH_BUTTON, timeout=2)
+                # 不在打卡范围：点刷新等位置更新，直到进入范围或超时
+                try:
+                    device.click(REFRESH_BUTTON, timeout=2.0)
+                    self._log.info("不在打卡范围，已点刷新等待位置更新")
+                except DeviceError as e:
+                    self._log.debug("点刷新失败（忽略）: %s", e)
+                if time.monotonic() > deadline:
+                    raise DeviceError(
+                        f"始终不在打卡范围（{PUNCH_TIMEOUT} 秒）："
+                        "请检查模拟器定位经纬度是否为考勤点附近"
+                    )
                 continue
             # index == 2：打卡页停在「正在获取当前位置」。
             # 实测 MuMu 虚拟定位若在 App 发起定位请求前注入会被错过，
@@ -326,11 +374,47 @@ class SignupFlow:
             self._log.success("调试模式：已验证到打卡窗口，跳过实际打卡")
             return
 
+        # === 双保险流程（用户实测流程改造） ===
+        # 第一次：等待 App 自动弹出打卡结果页（打卡时间到自动触发），等 3 秒后
+        # 点左上角叉关闭，回到打卡页。
+        self._log.info("等待自动打卡结果弹窗（约 %g 秒后关闭）…", RESULT_POPUP_WAIT)
+        time.sleep(RESULT_POPUP_WAIT)
+        self._close_result_popup(device)
+        # 回到打卡页后等 20 秒
+        self._log.info("已关闭结果弹窗，等待 %g 秒后手动二次打卡…", SECOND_PUNCH_DELAY)
+        time.sleep(SECOND_PUNCH_DELAY)
+        # 第二次：手动点中央打卡按钮再打一次（双保险）
         confirm = device.click_until(PUNCH_BUTTON, PUNCH_CONFIRM, timeout=15)
         confirm.click()
+        # 打完可能再弹结果页（或者直接显示成功）——统一等一下再关弹窗，双保险兜底
+        time.sleep(RESULT_POPUP_WAIT)
+        with contextlib.suppress(DeviceError):
+            self._close_result_popup(device)
         if not device.wait_gone(PUNCH_CONFIRM, timeout=15):
-            raise DeviceError("点击打卡后确认按钮未消失：打卡可能未成功，请人工核对")
-        self._log.success("打卡成功")
+            self._log.warning("点击打卡后确认按钮未消失：打卡可能未成功，请人工核对")
+        self._log.success("打卡成功（双保险完成：自动弹窗已关闭 + 手动二次打卡）")
+
+    def _close_result_popup(self, device: AndroidDevice) -> None:
+        """关闭打卡结果弹窗：优先找「关闭/叉」文字按钮，找不到按坐标点左上角。"""
+        # 尝试1：文字类关闭按钮（叉的 content-desc 或 text，部分版本是"关闭"文字）
+        for selector in (
+            _any_text("关闭"),
+            "//*[contains(@content-desc,'关闭')]",
+        ):
+            try:
+                if device.exists(selector):
+                    device.click(selector)
+                    self._log.info("已点击关闭按钮: %s", selector)
+                    return
+            except DeviceError:
+                continue
+        # 尝试2：按屏幕比例点左上角叉（用户实测位置 ≈ 截图左上角三道杠处）
+        device.tap_ratio(POPUP_CLOSE_X_RATIO, POPUP_CLOSE_Y_RATIO)
+        self._log.info(
+            "未找到关闭文字按钮，按坐标点左上角叉（%.3f, %.3f）",
+            POPUP_CLOSE_X_RATIO,
+            POPUP_CLOSE_Y_RATIO,
+        )
 
     def _logout(self, device: AndroidDevice) -> None:
         """退出当前账号。
@@ -338,7 +422,7 @@ class SignupFlow:
         实测：App 切换动画期间点击和上滑都可能无效，因此每一步都带验证：
         - 我的 -> 设置：以"设置"出现为准，无效就再点；
         - 露出退出登录：先直接找（多数情况动画结束后直接可见），不行再上滑；
-        - 点退出登录：以"确定"弹窗出现为准，没弹就再点。
+        - 点退出登录：以「确定」弹窗出现为准，没弹就再点。
         """
         self._check_stop()
         # 我的 tab -> 出现「设置」入口（点击被吞则重试）

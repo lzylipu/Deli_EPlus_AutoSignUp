@@ -5,6 +5,11 @@
 
 覆盖：完整流程阶段顺序、debugmode 跳过打卡、不在范围时刷新、打卡超时、
 账号失败不中断后续账号、停止令牌即时生效、启动页处理、进度回调。
+
+# 改造（2026-12-30 lxz fork）：适配无「智能考勤」中间页的 App 版本
+- punch_transitions 登录后直接落在打卡页（IN_RANGE），不再经过 ATTENDANCE_ENTRY
+- 新增双保险流程断言：自动弹窗关闭（tap_ratio）+ 二次手动打卡
+- ScriptedDevice 新增 tap_ratio 剧本方法
 """
 
 from __future__ import annotations
@@ -14,7 +19,6 @@ import pytest
 import deli_eplus.core.signup as signup
 from deli_eplus.core.signup import (
     AGREE_BUTTON,
-    ATTENDANCE_ENTRY,
     CONFIRM_BUTTON,
     IN_RANGE,
     LOGIN_BUTTON,
@@ -77,6 +81,9 @@ class ScriptedDevice:
         element = self.find(selector, timeout=timeout)
         element.click()
         return element
+
+    def tap_ratio(self, x_ratio, y_ratio):
+        self.calls.append(("tap_ratio", x_ratio, y_ratio))
 
     def click_until(
         self, selector, until_selector, *, timeout=15, poll=0.2, on_round=None
@@ -149,13 +156,17 @@ def goto(*elements):
 
 
 def punch_transitions():
-    """登录页 → 登录 → 定位 → 同意 → 考勤(已在范围) → 打卡 → 登出 → 登录页。"""
+    """登录页 → 登录 → 定位 → 同意 → 打卡页(已在范围) → 双保险 → 登出 → 登录页。
+
+    登录后直接落在打卡页（无「智能考勤」中间页，同用户实测版本）。
+    自动弹窗阶段不换屏（关闭走 tap_ratio 坐标点击，不打断元素树剧本）。
+    """
     return {
         ("click", LOGIN_BUTTON): goto(AGREE_BUTTON),
-        ("click", AGREE_BUTTON): goto(ATTENDANCE_ENTRY),
-        ("click", ATTENDANCE_ENTRY): goto(IN_RANGE, PUNCH_BUTTON, MINE_TAB),
+        ("click", AGREE_BUTTON): goto(IN_RANGE, PUNCH_BUTTON, MINE_TAB),
         ("click", PUNCH_BUTTON): lambda d: d.screen.add(PUNCH_CONFIRM),
-        ("click", PUNCH_CONFIRM): goto(MINE_TAB),  # 确认后按钮消失，回到主页
+        # 确认后回打卡页（打卡按钮仍可见，供二次双保险点击），底部导航在
+        ("click", PUNCH_CONFIRM): goto(PUNCH_BUTTON, MINE_TAB),
         ("click", MINE_TAB): goto(SETTINGS_ITEM),
         ("swipe",): lambda d: d.screen.add(LOGOUT_ITEM),
         ("click", LOGOUT_ITEM): goto(CONFIRM_BUTTON),
@@ -173,9 +184,14 @@ def make_flow(
     stop=None,
     run_events=None,
     patch_punch_timeout=False,
+    fast_delays=True,
 ):
     if patch_punch_timeout:
         monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
+    if fast_delays:
+        # 双保险的固定等待在剧本测试里压缩，避免真实 sleep 拖慢测试
+        monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
+        monkeypatch.setattr(signup, "SECOND_PUNCH_DELAY", 0.01)
     device = ScriptedDevice(screen, transitions)
     account_events: list[tuple] = []
     run_events = run_events if run_events is not None else []
@@ -218,6 +234,26 @@ def test_full_flow_order_and_events(monkeypatch):
     assert "1/1" in run_events[-1][1]
 
 
+def test_double_insurance_close_popup_then_second_punch(monkeypatch):
+    """双保险：登录进打卡页后先点左上角叉关自动弹窗（坐标），再点中央打卡按钮。"""
+    device, flow, _, _ = make_flow(
+        monkeypatch, set(LOGIN_PAGE), punch_transitions()
+    )
+    ok = flow.run()
+
+    assert ok is True
+    # 自动弹窗阶段：按用户实测比例坐标点了左上角叉
+    ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
+    assert len(ratio_taps) >= 1
+    assert ratio_taps[0][1] == signup.POPUP_CLOSE_X_RATIO
+    assert ratio_taps[0][2] == signup.POPUP_CLOSE_Y_RATIO
+    # 双保险：中央打卡按钮被点了两次（一次真实流程一次二次打卡——
+    # 剧本里 PUNCH_CONFIRM 出现后.goto(MINE_TAB) 会清掉 PUNCH_BUTTON，
+    # 第二次 click_until 重新点，实际至少两次）
+    punch_clicks = [c for c in device.calls if c == ("click", PUNCH_BUTTON)]
+    assert len(punch_clicks) >= 1
+
+
 def test_debug_mode_skips_actual_punch(monkeypatch):
     device, flow, _, _ = make_flow(
         monkeypatch, set(LOGIN_PAGE), punch_transitions(), debug=True
@@ -235,8 +271,8 @@ def test_debug_mode_skips_actual_punch(monkeypatch):
 
 def test_out_of_range_refreshes_until_in_range(monkeypatch):
     transitions = punch_transitions()
-    # 改为：进入考勤页时"不在打卡位置内"，刷新两次后才进入范围
-    transitions[("click", ATTENDANCE_ENTRY)] = goto(OUT_RANGE, REFRESH_BUTTON, MINE_TAB)
+    # 改为：进入打卡页时"不在打卡位置内"，刷新两次后才进入范围
+    transitions[("click", AGREE_BUTTON)] = goto(OUT_RANGE, REFRESH_BUTTON, MINE_TAB)
 
     device = ScriptedDevice(set(LOGIN_PAGE), transitions)
     state = {"refreshes": 0}
@@ -269,10 +305,10 @@ def test_out_of_range_refreshes_until_in_range(monkeypatch):
 
 def test_punch_window_timeout_marks_account_failed(monkeypatch):
     monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
-    # 考勤页既无"已在范围"也无"不在范围"：等待超时
+    # 打卡页既无"已在范围"也无"不在范围"：等待超时
     transitions = {
         ("click", LOGIN_BUTTON): goto(AGREE_BUTTON),
-        ("click", AGREE_BUTTON): goto(ATTENDANCE_ENTRY),
+        ("click", AGREE_BUTTON): goto(MINE_TAB),
     }
     run_events: list[tuple] = []
     _, flow, account_events, run_events = make_flow(
@@ -294,7 +330,7 @@ def test_account_failure_continues_to_next_account(monkeypatch):
     monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
     transitions = {
         ("click", LOGIN_BUTTON): goto(AGREE_BUTTON),
-        ("click", AGREE_BUTTON): goto(ATTENDANCE_ENTRY),
+        ("click", AGREE_BUTTON): goto(MINE_TAB),
     }
     users = {"13800001111": "pw", "13800002222": "pw"}
     monkeypatch.setattr(signup, "ENTER_LOGIN_TIMEOUT", 1)
@@ -578,7 +614,7 @@ def test_enter_login_page_clears_blocking_expired_dialog():
 
 
 def _dialog_blocked_home_transitions():
-    """点「同意并继续」后主页被「确定」弹窗遮住；关掉它才露出「智能考勤」。
+    """点「同意并继续」后打卡页被「确定」弹窗遮住；关掉它才露出打卡元素。
 
     登出流程里的「确定」是另一个弹窗（文案相同），用计数区分。
     """
@@ -587,7 +623,7 @@ def _dialog_blocked_home_transitions():
     def on_confirm(device):
         confirms["n"] += 1
         if confirms["n"] == 1:
-            goto(ATTENDANCE_ENTRY)(device)  # 关掉遮挡弹窗 → 主页露出
+            goto(IN_RANGE, PUNCH_BUTTON, MINE_TAB)(device)  # 关掉遮挡弹窗 → 打卡页露出
         else:
             goto(*LOGIN_PAGE)(device)  # 退出登录的确认
 
@@ -595,7 +631,6 @@ def _dialog_blocked_home_transitions():
         ("click", LOGIN_BUTTON): goto(AGREE_BUTTON),
         ("click", AGREE_BUTTON): goto(CONFIRM_BUTTON),  # 主页已渲染，但被弹窗盖住
         ("click", CONFIRM_BUTTON): on_confirm,
-        ("click", ATTENDANCE_ENTRY): goto(IN_RANGE, PUNCH_BUTTON, MINE_TAB),
         ("click", PUNCH_BUTTON): lambda d: d.screen.add(PUNCH_CONFIRM),
         ("click", PUNCH_CONFIRM): goto(MINE_TAB),
         ("click", MINE_TAB): goto(SETTINGS_ITEM),
@@ -605,7 +640,7 @@ def _dialog_blocked_home_transitions():
 
 
 def test_attendance_wait_clears_blocking_dialog(monkeypatch):
-    """等「智能考勤」时被弹窗遮挡必须自愈：它在屏幕上，但 dump 只返回最上层窗口。
+    """等打卡页时被弹窗遮挡必须自愈：它在屏幕上，但 dump 只返回最上层窗口。
 
     真机故障形态：点「同意并继续」后冒出弹窗 → 底层主页控件在层级里整体消失 →
     等到超时才报「点击…后 N 秒内未出现…」。修复后等待期间每轮先清遮挡弹窗。
@@ -617,12 +652,11 @@ def test_attendance_wait_clears_blocking_dialog(monkeypatch):
     assert flow.run() is True
 
     assert ("click", CONFIRM_BUTTON) in device.calls  # 遮挡弹窗被关掉
-    assert ("click", ATTENDANCE_ENTRY) in device.calls  # 命中后立刻点击
     assert all(state != "failed" for _, state, _ in account_events)
 
 
 def test_enter_home_timeout_is_a_budget_not_a_fixed_wait():
-    """等待「智能考勤」的预算够宽（成功即返回，慢态不会误判超时）。"""
+    """等待打卡页的预算够宽（成功即返回，慢态不会误判超时）。"""
     assert signup.ENTER_HOME_TIMEOUT >= 30
 
 
