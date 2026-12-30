@@ -101,12 +101,13 @@ REFRESH_BUTTON = _text("刷新")
 PUNCH_TEXTS = (_text("上班打卡"), _text("下班打卡"), _text("更新打卡"))
 # 打卡确认大按钮
 PUNCH_CONFIRM = "//android.widget.ImageButton"
-# 打卡结果页标志文字（打卡成功页：标题 + 底部考勤记录链接）。
-# 用任意控件模糊匹配：结果页标题可能是 ImageView/大字号自定义控件，
-# 锁 TextView 或精确匹配会在真实机上判否（2026-12-30 19:30 实测事故）
+# 打卡结果页标志文字：只认「打卡成功」。
+# 注意不能用「考勤记录」当标志——打卡主页上本来就常驻「考勤记录」入口，
+# 拿它判弹窗会恒判"弹窗在屏"，导致没弹窗也去点左上角叉（2026-12-30
+# 实测回归：误点三道杠 + 误报自动打卡已完成）。任意控件模糊匹配：
+# 结果页标题可能是 ImageView/大字号自定义控件，锁 TextView 会判否。
 POPUP_SUCCESS = _contains_any("打卡成功")
-POPUP_RECORD = _contains_any("考勤记录")
-POPUP_MARKERS = (POPUP_SUCCESS, POPUP_RECORD)
+POPUP_MARKERS = (POPUP_SUCCESS,)
 
 # 登录页候选：广告(跳过) / 已登录(我的) / 目标(登录)
 LAUNCH_CANDIDATES = (SKIP_AD, MINE_TAB, LOGIN_BUTTON)
@@ -133,8 +134,7 @@ POPUP_CLOSE_X_RATIO = 0.055  # 相对屏幕宽的比例
 POPUP_CLOSE_Y_RATIO = 0.086  # 相对屏幕高的比例
 # 第二次手动打卡前等待秒数（App 连续打卡有间隔，用户要求 20 秒）
 SECOND_PUNCH_DELAY = 20.0
-RESULT_POPUP_TIMEOUT = 20.0  # 手动打卡后等待结果页标志文字出现的时限
-RESULT_POPUP_POLL = 0.2  # 结果页轮询间隔——成功页会快速自动消失，必须抓得快
+RESULT_CONFIRM_WAIT = 1.5  # 打卡后等结果页弹出的秒数（用户定稿 1~2 秒）
 
 
 class SignupFlow:
@@ -433,28 +433,55 @@ class SignupFlow:
             self._log.success("调试模式：已验证到打卡窗口，跳过实际打卡")
             return
 
-        # === 双保险流程（锚点状态机） ===
-        # 第一次：到点 App 会自动打卡并弹结果页（「打卡成功」标题 +「考勤记录」）。
-        # 等 3 秒给自动打卡留出时间，再看结果页是否出现。
+        # === 双保险流程（用户定稿逻辑，2026-12-30） ===
+        # 打卡页就绪后先等 3 秒，看 App 是否已自动打卡（结果页「打卡成功」在屏）：
+        # 有 → 自动打卡已完成：关叉回打卡页 → 等 20 秒 → 手动补一枪；
+        # 没有 → App 没自动打卡：不碰叉，直接手动打卡。
+        # 两条路都一样确认：打卡后等 1.5 秒再识别「打卡成功」——
+        # 在屏 = 关叉，标记成功；不在屏 = 兜底判定（打卡按钮已不在屏上
+        # 说明 App 已受理、界面离开了打卡态，同样成功）。
         self._log.info("等待自动打卡结果页（约 %g 秒）…", RESULT_POPUP_WAIT)
         time.sleep(RESULT_POPUP_WAIT)
         if self._close_result_popup(device):
-            # 自动打卡已完成：关掉结果页回打卡页，等 20 秒（App 连续打卡
-            # 间隔）后手动补一枪——两次打卡互为保障。
-            self._log.info("自动打卡已完成，等待 %g 秒后手动补一次", SECOND_PUNCH_DELAY)
+            # 「打卡成功」在屏 = App 已自动打卡：关叉回打卡页，等 20 秒
+            # （App 连续打卡间隔）后手动补一枪——两次打卡互为保障。
+            self._log.info(
+                "自动打卡已完成（结果页已确认），等待 %g 秒后手动补一次",
+                SECOND_PUNCH_DELAY,
+            )
             time.sleep(SECOND_PUNCH_DELAY)
             self._manual_punch(device)
-            # 第二次打卡的结果页：见标志文字即确认，再关掉
-            self._await_result_popup(device)
-            self._close_result_popup(device)
-            self._log.success("打卡成功（双保险完成：自动打卡已确认 + 手动二次打卡）")
+            self._confirm_punch_result(device)
+            self._log.success("打卡成功（自动打卡已确认 + 手动二次打卡补一枪）")
         else:
-            # 没弹结果页 = App 没有自动打卡：手动点中央打卡按钮。
+            # 「打卡成功」不在屏 = App 没有自动打卡：不碰叉，直接手动打卡。
+            self._log.info("未见自动打卡结果页，直接手动打卡")
             self._manual_punch(device)
-            # 打卡成功的唯一判据：结果页标志文字出现（不识别时间）。
-            self._await_result_popup(device)
+            self._confirm_punch_result(device)
+            self._log.success("打卡成功（手动打卡已确认）")
+
+    def _confirm_punch_result(self, device: AndroidDevice) -> None:
+        """打卡后的结果确认（自动/手动两路共用）。
+
+        等 1.5 秒（结果页弹出时间）后识别「打卡成功」：
+        - 在屏：关掉结果页，打卡确认完成；
+        - 不在屏：兜底——中央打卡按钮已不在屏上 = App 已受理打卡（界面离开
+          打卡态），按成功放行并告警；按钮仍在屏上则打卡没生效，报失败。
+        """
+        time.sleep(RESULT_CONFIRM_WAIT)
+        if any(device.exists(m) for m in POPUP_MARKERS):
+            self._log.info("打卡成功页已确认（标志文字在屏）")
             self._close_result_popup(device)
-            self._log.success("打卡成功（结果页已确认）")
+            return
+        if not any(device.exists(s) for s in PUNCH_TEXTS):
+            self._log.warning(
+                "打卡成功页未出现，但中央打卡按钮已不在屏上"
+                "（界面已离开打卡态），判定为打卡已被 App 受理"
+            )
+            return
+        raise DeviceError(
+            "打卡后未见成功页且打卡按钮仍在屏上：打卡可能未成功，请人工核对"
+        )
 
     def _manual_punch(self, device: AndroidDevice, timeout: float = 15) -> None:
         """点中央打卡按钮（精确文字），以确认大按钮出现后点下为准。
@@ -492,45 +519,16 @@ class SignupFlow:
             f"点击打卡按钮后 {timeout:g} 秒内未出现确认大按钮（{PUNCH_CONFIRM}）"
         ) from last_error
 
-    def _await_result_popup(
-        self, device: AndroidDevice, timeout: float = RESULT_POPUP_TIMEOUT
-    ) -> None:
-        """等待打卡结果页标志文字出现——打卡成功的判据。
-
-        成功页可能几秒内自动消失（2026-12-30 19:30 实测：确认点击后结果页
-        一闪而过回主页），轮询必须快；20 秒内没抓到标志文字时兜底判定：
-        若中央打卡按钮已不在屏上（App 接受打卡后按钮状态改变），按打卡成功
-        放行并告警；按钮仍在屏上则打卡确实没生效，报失败。
-        """
-        self._log.info("等待打卡结果页出现…")
-        try:
-            device.wait_any(POPUP_MARKERS, timeout=timeout, poll=RESULT_POPUP_POLL)
-            self._log.info("打卡结果页已出现（标志文字确认）")
-            return
-        except ElementTimeoutError:
-            pass
-        # 兜底：打卡按钮不在屏上 = 界面已离开打卡态，视为打卡已被 App 受理
-        if not any(device.exists(s) for s in PUNCH_TEXTS):
-            self._log.warning(
-                "结果页标志未抓到（成功页可能一闪而过），"
-                "但中央打卡按钮已不在屏上，判定为打卡已被受理"
-            )
-            return
-        raise DeviceError(
-            f"打卡后 {timeout:g} 秒内未见结果页且打卡按钮仍在屏上："
-            "打卡可能未成功，请人工核对"
-        )
-
     def _close_result_popup(self, device: AndroidDevice) -> bool:
-        """关闭打卡结果弹窗——先确认标志文字在屏上再动，绝不盲点。返回是否处理过。
+        """关闭打卡结果弹窗——先确认「打卡成功」标志在屏上再动，绝不盲点。返回是否处理过。
 
-        弹窗标志：「打卡成功」标题或「考勤记录」链接（用户实测截图）。
+        弹窗标志只有「打卡成功」（打卡主页常驻「考勤记录」入口，不能当标志）。
         弹窗不在屏幕上 = App 没弹结果页 / 已被关掉，直接跳过：
         打卡主页左上角是三道杠，此时按坐标点击会误进组织页（18:16 实测事故）。
         """
         in_popup = any(device.exists(m) for m in POPUP_MARKERS)
         if not in_popup:
-            self._log.info("未见结果弹窗（打卡成功/考勤记录均不在屏上），跳过关闭")
+            self._log.info("未见打卡成功页，跳过关闭")
             return False
         # 尝试1：文字类关闭按钮（叉的 content-desc 或 text，部分版本是"关闭"文字）
         for selector in (

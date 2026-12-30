@@ -45,7 +45,7 @@ from deli_eplus.device.exceptions import DeviceError, ElementTimeoutError
 LOGIN_PAGE = {PHONE_INPUT, PASSWORD_INPUT, LOGIN_BUTTON}
 # 打卡页（就绪态）：状态文案 + 中央打卡按钮（精确文字）+ 底部导航
 PUNCH_PAGE = (IN_RANGE, signup.PUNCH_TEXTS[0], MINE_TAB)
-RESULT_PAGE = (signup.POPUP_SUCCESS, signup.POPUP_RECORD)
+RESULT_PAGE = (signup.POPUP_SUCCESS,)  # 结果页标志只认「打卡成功」
 
 
 class ScriptedDevice:
@@ -205,7 +205,7 @@ def make_flow(
         # 双保险的固定等待在剧本测试里压缩，避免真实 sleep 拖慢测试
         monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
         monkeypatch.setattr(signup, "SECOND_PUNCH_DELAY", 0.01)
-        monkeypatch.setattr(signup, "RESULT_POPUP_TIMEOUT", 0.01)
+        monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
     device = ScriptedDevice(screen, transitions)
     account_events: list[tuple] = []
     run_events = run_events if run_events is not None else []
@@ -304,13 +304,21 @@ def test_close_result_popup_taps_x_when_popup_present(monkeypatch):
     assert ratio_taps[0][2] == signup.POPUP_CLOSE_Y_RATIO
 
 
-def test_await_result_popup_is_required_for_success(monkeypatch):
-    """手动打卡后结果页不出现 = 失败（打卡成功的唯一判据），绝不静默当成功。"""
+def test_confirm_punch_result_fails_when_punch_button_still_on_screen(monkeypatch):
+    """打卡后既无成功页、打卡按钮又还在屏上 = 打卡没生效，必须报失败。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
-    monkeypatch.setattr(signup, "RESULT_POPUP_TIMEOUT", 0.1)
+    monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
     with pytest.raises(DeviceError) as exc:
-        _bare_flow()._await_result_popup(device)
-    assert "结果页" in str(exc.value)
+        _bare_flow()._confirm_punch_result(device)
+    assert "打卡" in str(exc.value)
+
+
+def test_confirm_punch_result_accepts_when_punch_button_gone(monkeypatch):
+    """打卡后成功页没抓到、但打卡按钮已不在屏上 = App 已受理，按成功放行。"""
+    # 屏上只剩状态文案和导航，没有打卡按钮也没有成功页
+    device = ScriptedDevice({IN_RANGE, MINE_TAB})
+    monkeypatch.setattr(signup, "RESULT_CONFIRM_WAIT", 0.01)
+    _bare_flow()._confirm_punch_result(device)  # 不抛异常即通过
 
 
 def test_wait_home_closes_blocking_result_popup(monkeypatch):
