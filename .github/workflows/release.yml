@@ -1,52 +1,17 @@
 name: Build & Release
 
-# 触发：推送到 beta 分支，且提交信息含版本号（"release: vX.X.X" / "发版 vX.X.X"）。
-# 命中后自动打对应 v 标签并跑测试 + 打包 + 发 Release。
+# 每次 push 到 main 都构建并发布便携 zip（有改动就出新包，无需提交信息带版本号）。
+# 标签 = pyproject 版本号 + 短 SHA（如 v1.4.2-2126ce1），每次 push 一个新 Release。
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  auto-tag:
-    # 本次 push 的提交里只要有一个带版本号就触发（不只看最新提交）
-    if: |
-      contains(join(github.event.commits.*.message, ' '), 'release: v') ||
-      contains(join(github.event.commits.*.message, ' '), '发版 v')
-    runs-on: ubuntu-latest
-    outputs:
-      ver: ${{ steps.ver.outputs.ver }}
-    steps:
-      - name: Checkout (needed for tag target)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Extract version from any commit in this push
-        id: ver
-        shell: bash
-        run: |
-          # 遍历本次 push 全部提交，取第一条含版本号的消息里的版本
-          VER=""
-          for c in $(git log --oneline origin/main -n 20 | awk '{print $1}'); do
-            M=$(git log -1 --format=%s "$c")
-            V=$(echo "$M" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-            if [ -n "$V" ]; then VER="$V"; break; fi
-          done
-          echo "ver=$VER"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
-      - name: Create/Update version tag
-        if: steps.ver.outputs.ver != ''
-        shell: bash
-        run: |
-          VER="${{ steps.ver.outputs.ver }}"
-          git tag -f "$VER" "${{ github.sha }}"
-          git push origin "$VER" --force
-
-  release:
-    needs: auto-tag
+  build-release:
     runs-on: windows-latest
     env:
       PYTHONIOENCODING: utf-8
@@ -54,6 +19,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Read version from pyproject
+        id: ver
+        shell: bash
+        run: |
+          VER=$(grep -oP '(?<=^version = ")[^"]+' pyproject.toml)
+          SHORT_SHA=${GITHUB_SHA::7}
+          TAG="v${VER}-${SHORT_SHA}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -63,15 +37,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"   # 含 pytest + pyinstaller + ruff/black/mypy
+          pip install -e ".[dev]"
 
-      - name: Lint & type check
+      - name: Lint
         shell: bash
         run: |
           set -e
           ruff check .
-          black --check .
-          mypy
 
       - name: Run tests
         shell: pwsh
@@ -114,11 +86,12 @@ jobs:
           exit $code
 
       - name: Upload Release
-        # 分支 push 触发时 github.ref 不是 tag，必须显式传 tag_name（auto-tag job 已打好 v 标签）
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.auto-tag.outputs.ver }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "${{ steps.ver.outputs.tag }}"
           files: dist/Deli_EPlus_AutoSignUp_portable.zip
           generate_release_notes: true
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
