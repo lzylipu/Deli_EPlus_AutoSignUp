@@ -6,6 +6,12 @@
 > 本文件自 v1.4.0 起建立；更早版本的变更请看
 > [提交历史](https://github.com/xinbaji/Deli_EPlus_AutoSignUp/commits/main)。
 
+## [1.6.1] - 2026-12-31
+
+### 修复
+
+- `_punch` 返回类型注解改为 `-> str`（CI mypy 三处 return-value 报错）。
+
 ## [1.6.0] - 2026-12-31
 
 ### 变更（用户定稿，只等自动打卡）
