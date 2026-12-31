@@ -275,7 +275,20 @@ def test_auto_punch_wait_catches_late_result_page(monkeypatch):
 
     assert flow.run() is True
     ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
-    assert len(ratio_taps) == 1
+    assert len(ratio_taps) >= 1  # 关叉执行（结果页常驻时还会补点一次，见下一条测试）
+
+
+def test_auto_punch_close_popup_repeats_when_still_on_screen(monkeypatch):
+    """关叉后结果页仍在屏上（点歪/动画没结束）→ 立刻补点一次叉，绝不死等满窗口。"""
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    device.screen.add(signup.POPUP_SUCCESS)  # 常驻不消失：模拟叉没点中
+    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 5.0)
+    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
+    flow = _bare_flow()
+
+    assert flow._wait_auto_punch(device) == "success"
+    ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
+    assert len(ratio_taps) == 2  # 第一叉 + 补叉
 
 
 def test_already_punched_marker_skips_without_actions(monkeypatch):

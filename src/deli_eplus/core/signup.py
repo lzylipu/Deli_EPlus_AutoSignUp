@@ -132,12 +132,12 @@ EXPIRED_WATCH_INTERVAL = 0.5  # 失效弹窗监听线程的轮询间隔
 # --- 自动打卡结果等待（用户定稿 2026-12-31） ---
 # 打卡页就绪后只等 App 自动打卡并弹结果页，**绝不手动打卡**。
 # 连续轮询「打卡成功」结果页，最长 60 秒；窗口内抓到→关叉→标记成功。
-RESULT_POPUP_WAIT = 3.0  # 打卡页就绪后先等 App 自动弹结果页（渲染/动画）的静默秒数
+RESULT_POPUP_WAIT = 1.0  # 打卡页就绪后先静默等 App 自动弹结果页（渲染/动画）的秒数
 AUTO_PUNCH_WAIT = 60.0  # 等自动打卡结果页的总窗口（用户要求约 1 分钟）
 AUTO_PUNCH_POLL = 0.2  # 结果页轮询间隔（成功页可能一闪而过，抓高频点）
-# 左上角叉按钮：不在文字树上，只能坐标点击（MuMu 1080x1920 下左上角）
-POPUP_CLOSE_X_RATIO = 0.055  # 相对屏幕宽的比例
-POPUP_CLOSE_Y_RATIO = 0.086  # 相对屏幕高的比例
+# 结果页截图（1080x1920 实测）：✕ 中心 ≈ (87,161)，即 x/1080≈0.080、y/1920≈0.084
+POPUP_CLOSE_X_RATIO = 0.080  # 相对屏幕宽的比例
+POPUP_CLOSE_Y_RATIO = 0.084  # 相对屏幕高的比例
 
 
 class SignupFlow:
@@ -397,7 +397,7 @@ class SignupFlow:
                 )
 
     def _punch(self, device: AndroidDevice) -> str:
-        """打卡主流程：位置判定 → 自动弹窗/手动打卡 → 结果页确认 → 双保险。"""
+        """打卡主流程：位置判定 → 等待 App 自动打卡结果页（绝不手动点打卡）。"""
         self._check_stop()
         deadline = time.monotonic() + PUNCH_TIMEOUT
         last_inject = 0.0
@@ -427,9 +427,9 @@ class SignupFlow:
                         "请检查模拟器定位经纬度是否为考勤点附近"
                     )
                 continue
-            # index == 2：打卡页停在「正在获取当前位置」。
-            # 实测 MuMu 虚拟定位若在 App 发起定位请求前注入会被错过，
-            # 页面已就绪时重新注入一次（节流 5s）即可让 App 采纳坐标。
+            # index == 2：备用路径——打卡页仍卡在「正在获取当前位置」。
+            # 正常情况下开 App 前注入的坐标直接生效；只有 App 没采纳时，
+            # 页面已就绪再重新注入一次（节流 5s）触发位置更新。
             if time.monotonic() - last_inject >= 5.0:
                 last_inject = time.monotonic()
                 self._log.info("考勤页仍在定位中，重新注入虚拟定位以触发位置更新")
@@ -480,14 +480,20 @@ class SignupFlow:
         - 「已打卡」标记在屏 → 不操作 → already（本日已打过卡，略过该账号）；
         - 窗口结束都没有 → 不点叉、不猜测、不报失败 → unknown。
         每轮先清普通遮挡弹窗（权限/协议），避免 dump 只返回最上层而误判。
+        关叉后若界面仍被结果页盖着（叉点歪/动画未结束），立刻补点一次叉，
+        绝不把「结果页还开着」当成"没识别到"死等满窗口（2026-12-31 实测）。
         """
         deadline = time.monotonic() + (AUTO_PUNCH_WAIT if timeout is None else timeout)
         while True:
             self._check_stop()
             try:
                 if any(device.exists(m) for m in POPUP_MARKERS):
-                    self._log.info("识别到打卡成功结果页")
+                    self._log.info("识别到打卡成功结果页，点叉关闭")
                     self._close_result_popup(device)
+                    time.sleep(0.8)  # 关闭动画
+                    if any(device.exists(m) for m in POPUP_MARKERS):
+                        self._log.info("结果页仍在屏上，补点一次左上角叉")
+                        self._close_result_popup(device)
                     return "success"
                 if any(device.exists(m) for m in ALREADY_PUNCHED_MARKERS):
                     self._log.info("识别到已打卡标记（本日已打过卡）")
