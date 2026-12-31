@@ -3,17 +3,19 @@
 打桩点只有 create_device（返回剧本设备），_prepare_app/_enter_login_page
 都走真实实现，保证阶段编排本身被完整覆盖。
 
-覆盖：完整流程阶段顺序、debugmode 跳过打卡、不在范围时刷新、打卡超时、
-账号失败不中断后续账号、停止令牌即时生效、启动页处理、进度回调。
+覆盖：完整流程阶段顺序、debugmode、登录失败、停在打卡页不跳转（换号）、
+结果页各种弹出时机（登录后立即/延迟/一闪而过）、账号失败不中断后续账号、
+停止令牌即时生效、启动页处理、进度回调。
 
-# 改造（2026-12-31 lxz fork，v1.6.0 只等自动打卡）
-- 登录点击后直达打卡页（无「同意并继续」「智能考勤」锚点）；
-- 本程序**绝不手动点打卡**（重复打卡污染考勤记录）：打卡页就绪后
-  连续轮询 App 自动弹出的结果页最长 60 秒，抓到「打卡成功」→ 关叉 → 成功；
-- 60 秒内没有结果页：认「已打卡」标记 → 直接略过该账号；都没有 →
-  不做任何操作，继续下一账号（不报失败、不猜测）；
-- 关叉防呆：只有 POPUP_MARKERS 在屏上才 tap_ratio 点左上角叉，绝不盲点
-  （主页左上角是三道杠，误点进组织页卡死）；
+# 改造（2026-12-31 lxz fork，v1.6.6 用户定稿逻辑）
+- 结果页「打卡成功」是**唯一**成功判据：登录后单循环盯打卡页（截图 1）→
+  结果页（截图 2）的整屏跳转，抓到即关叉标记成功；
+- 打过卡后界面仍是上班打卡字样（无「已打卡」文字）：停在打卡页约 20 秒
+  不跳转 → 不做任何操作、不报失败，直接换下一个账号（no_jump）；
+- 删除 90 秒位置循环（不存在「等待打卡窗口超时…检查经纬度」这类报错）；
+- 登录后仍停留在登录页 = 登录失败，如实标记该账号失败；
+- 绝不手动点打卡（重复打卡污染考勤记录）；关叉防呆：只有 POPUP_MARKERS
+  在屏上才 tap_ratio 点左上角叉，绝不盲点（主页左上角是三道杠）；
 - ScriptedDevice.tap_ratio 会触发 transitions（与真实点击语义一致）。
 """
 
@@ -32,10 +34,8 @@ from deli_eplus.core.signup import (
     LOGIN_BUTTON,
     LOGOUT_ITEM,
     MINE_TAB,
-    OUT_RANGE,
     PASSWORD_INPUT,
     PHONE_INPUT,
-    REFRESH_BUTTON,
     SETTINGS_ITEM,
     SKIP_AD,
     Package,
@@ -44,7 +44,7 @@ from deli_eplus.core.signup import (
 from deli_eplus.device.exceptions import DeviceError, ElementTimeoutError
 
 LOGIN_PAGE = {PHONE_INPUT, PASSWORD_INPUT, LOGIN_BUTTON}
-# 打卡页（就绪态）：状态文案 + 底部导航（v1.6.0 起不再手动点打卡按钮）
+# 打卡页（截图 1，上班打卡界面）：状态文案 + 底部导航
 PUNCH_PAGE = (IN_RANGE, MINE_TAB)
 RESULT_PAGE = (signup.POPUP_SUCCESS,)  # 结果页标志只认「打卡成功」
 
@@ -166,7 +166,7 @@ def goto(*elements):
 
 
 def punch_transitions():
-    """登录页 → 登录 → App 自动打卡结果页 → 关叉 → 打卡页 → 登出（全自动，无手动打卡）。"""
+    """登录页 → 登录 → App 自动打卡整屏跳结果页 → 关叉 → 打卡页 → 登出。"""
     return {
         ("click", LOGIN_BUTTON): goto(*RESULT_PAGE),
         # 弹窗标志在屏时才有的坐标点叉 → 回打卡页
@@ -189,16 +189,12 @@ def make_flow(
     debug=False,
     stop=None,
     run_events=None,
-    patch_punch_timeout=False,
     fast_delays=True,
 ):
-    if patch_punch_timeout:
-        monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
     if fast_delays:
-        # 自动打卡等待的固定等待在剧本测试里压缩，避免真实 sleep 拖慢测试
-        monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
-        monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 0.3)
-        monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
+        # 停留判定窗口与轮询间隔在剧本测试里压缩，避免真实 sleep 拖慢测试
+        monkeypatch.setattr(signup, "NO_JUMP_STAY", 0.5)
+        monkeypatch.setattr(signup, "POLL", 0.05)
     device = ScriptedDevice(screen, transitions)
     account_events: list[tuple] = []
     run_events = run_events if run_events is not None else []
@@ -230,7 +226,7 @@ def test_full_flow_order_and_events(monkeypatch):
     assert ("type", PHONE_INPUT, "13800001111") in calls
     assert ("type", PASSWORD_INPUT, "pw") in calls
     assert ("location", 31.2, 121.4) in calls
-    # 阶段顺序：进桌面先注入定位 → 登录 → 关打卡成功弹窗 → 退出登录
+    # 阶段顺序：进桌面先注入定位 → 登录 → 识别结果页关叉 → 退出登录
     location_index = calls.index(("location", 31.2, 121.4))
     login_index = calls.index(("type", PHONE_INPUT, "13800001111"))
     close_index = calls.index(
@@ -244,7 +240,7 @@ def test_full_flow_order_and_events(monkeypatch):
 
 
 def test_no_manual_punch_anywhere(monkeypatch):
-    """v1.6.0 起绝不手动点打卡（重复打卡污染考勤记录）：只等 App 自动打卡结果页。"""
+    """绝不手动点打卡（重复打卡污染考勤记录）：只识别 App 自动打卡的结果页。"""
     device, flow, _, _ = make_flow(monkeypatch, set(LOGIN_PAGE), punch_transitions())
     assert flow.run() is True
     # 除登录/我的/设置/退出/确定/跳过等导航点击外，不得有任何打卡按钮点击
@@ -252,42 +248,60 @@ def test_no_manual_punch_anywhere(monkeypatch):
     assert all("打卡" not in (s or "") for s in selector_clicks)
 
 
-def test_auto_punch_wait_catches_late_result_page(monkeypatch):
-    """打卡页就绪后 App 过一会儿才弹结果页：轮询窗口内抓到即成功并关叉。"""
-    transitions = punch_transitions()
-
-    def delayed_popup(d):
-        goto(*PUNCH_PAGE)(d)
-
-        def fire():
-            time.sleep(0.2)
-            d.screen.add(signup.POPUP_SUCCESS)
-
-        threading.Thread(target=fire, daemon=True).start()
-
-    transitions[("click", LOGIN_BUTTON)] = delayed_popup
-    device, flow, _, _ = make_flow(
-        monkeypatch, set(LOGIN_PAGE), transitions, fast_delays=False
+def test_result_page_right_after_login_counts_as_success(monkeypatch):
+    """登录后 App 直接整屏跳结果页 → 立即识别、关叉、标记成功。"""
+    device, flow, account_events, _ = make_flow(
+        monkeypatch, set(LOGIN_PAGE), punch_transitions()
     )
-    monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 3.0)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
-
     assert flow.run() is True
+    states = {p: s for p, s, _ in account_events}
+    assert states["13800001111"] == "done"
     ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
-    assert len(ratio_taps) >= 1  # 关叉执行（结果页常驻时还会补点一次，见下一条测试）
+    assert len(ratio_taps) >= 1  # 关叉确实执行了
 
 
-def test_auto_punch_close_popup_repeats_when_still_on_screen(monkeypatch):
+def test_watch_catches_late_result_page(monkeypatch):
+    """打卡页就绪后 App 过一会儿才跳结果页：轮询窗口内抓到即成功并关叉。"""
+    monkeypatch.setattr(signup, "NO_JUMP_STAY", 3.0)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    flow = _bare_flow()
+
+    def fire():
+        time.sleep(0.2)
+        device.screen.add(signup.POPUP_SUCCESS)
+
+    threading.Thread(target=fire, daemon=True).start()
+
+    assert flow._watch_auto_punch(device) == "success"
+    ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
+    assert len(ratio_taps) >= 1
+
+
+def test_watch_catches_flash_result_page(monkeypatch):
+    """成功页零点几秒即消失：高频轮询必须抓到那一瞬并关叉。"""
+    monkeypatch.setattr(signup, "NO_JUMP_STAY", 2.0)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    flow = _bare_flow()
+
+    device.screen.add(signup.POPUP_SUCCESS)
+    timer = threading.Timer(0.5, lambda: device.screen.discard(signup.POPUP_SUCCESS))
+    timer.daemon = True
+    timer.start()
+
+    assert flow._watch_auto_punch(device) == "success"
+    assert any(c[0] == "tap_ratio" for c in device.calls)  # 关叉确实执行了
+
+
+def test_watch_close_popup_repeats_when_still_on_screen(monkeypatch):
     """关叉后结果页仍在屏上（点歪/动画没结束）→ 每 0.5s 复点叉直到消失或超时。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
     device.screen.add(signup.POPUP_SUCCESS)  # 常驻不消失：模拟叉没点中
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 5.0)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
     monkeypatch.setattr(signup, "RESULT_CLOSE_TIMEOUT", 0.2)
     flow = _bare_flow()
 
-    assert flow._wait_auto_punch(device) == "success"
+    assert flow._watch_auto_punch(device) == "success"
     ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
     assert len(ratio_taps) == 2  # 第一叉 + 复检补叉
 
@@ -313,6 +327,90 @@ def test_wait_result_popup_closed_repeats_tap_until_gone(monkeypatch):
     flow._wait_result_popup_closed(device)
     assert state["taps"] == 2
     assert not any(device.exists(m) for m in signup.POPUP_MARKERS)
+
+
+def test_stay_on_punch_page_returns_no_jump_without_actions(monkeypatch):
+    """停在打卡页不跳转（已打过卡时界面仍是上班打卡字样）→ 不操作不报失败。"""
+    monkeypatch.setattr(signup, "NO_JUMP_STAY", 0.6)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    flow = _bare_flow()
+
+    assert flow._watch_auto_punch(device) == "no_jump"
+    assert device.calls == []  # 不点叉、不点任何按钮
+
+
+def test_punch_returns_done_when_no_result_page(monkeypatch):
+    """打卡页停着不动、无自动打卡跳转 → 不报失败，登出后账号正常完成。"""
+    transitions = {
+        ("click", LOGIN_BUTTON): goto(*PUNCH_PAGE),
+        ("click", MINE_TAB): goto(SETTINGS_ITEM),
+        ("swipe",): lambda d: d.screen.add(LOGOUT_ITEM),
+        ("click", LOGOUT_ITEM): goto(CONFIRM_BUTTON),
+        ("click", CONFIRM_BUTTON): goto(*LOGIN_PAGE),
+    }
+    device, flow, account_events, _ = make_flow(
+        monkeypatch, set(LOGIN_PAGE), transitions
+    )
+    assert flow.run() is True
+    states = {p: s for p, s, _ in account_events}
+    assert states["13800001111"] == "done"
+    assert not any(c[0] == "tap_ratio" for c in device.calls)
+
+
+def test_unknown_page_times_out_without_punch_error(monkeypatch):
+    """登录后停在未知页面（既非登录页也非打卡页）→ 等满上限后正常登出收场。
+
+    回归守卫：不得再出现「等待打卡窗口超时（90 秒）：请检查模拟器定位
+    经纬度」这类把"等结果页"误报成"定位错误"的旧文案（v1.6.6 已删除
+    90 秒位置循环）。
+    """
+    monkeypatch.setattr(signup, "RESULT_WATCH_CEILING", 0.6)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    transitions = {
+        ("click", LOGIN_BUTTON): goto(MINE_TAB),
+        ("click", MINE_TAB): goto(SETTINGS_ITEM),
+        ("swipe",): lambda d: d.screen.add(LOGOUT_ITEM),
+        ("click", LOGOUT_ITEM): goto(CONFIRM_BUTTON),
+        ("click", CONFIRM_BUTTON): goto(*LOGIN_PAGE),
+    }
+    device, flow, account_events, _ = make_flow(
+        monkeypatch, set(LOGIN_PAGE), transitions
+    )
+    assert flow.run() is True
+    states = {p: s for p, s, _ in account_events}
+    assert states["13800001111"] == "done"
+    assert all("打卡窗口" not in m for _, _, m in account_events)
+
+
+def test_failed_login_marks_account_failed_and_continues(monkeypatch):
+    """账号密码错误停在登录页 → 该账号如实失败，第二个账号仍被尝试。"""
+    monkeypatch.setattr(signup, "LOGIN_SETTLE_TIMEOUT", 0.6)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    transitions = {}  # 点登录后页面不变（模拟密码错误停在登录页）
+    users = {"13800001111": "pw", "13800002222": "pw"}
+    _, flow, account_events, run_events = make_flow(
+        monkeypatch, set(LOGIN_PAGE), transitions, users=users
+    )
+    ok = flow.run()
+
+    assert ok is False
+    states = {p: s for p, s, _ in account_events}
+    assert states["13800001111"] == "failed"
+    assert states["13800002222"] == "failed"
+    assert run_events[-1][0] == "finished"
+    assert "0/2" in run_events[-1][1]
+
+
+def test_watch_debug_mode_returns_debug(monkeypatch):
+    """debug 模式：不等打卡时间窗，见到打卡页即返回，不碰任何打卡相关操作。"""
+    monkeypatch.setattr(signup, "DEBUG_WATCH_CEILING", 0.5)
+    monkeypatch.setattr(signup, "POLL", 0.05)
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    flow = _bare_flow(debug=True)
+
+    assert flow._watch_auto_punch(device) == "debug"
+    assert device.calls == []
 
 
 def test_start_app_stops_residual_process_first(monkeypatch):
@@ -343,90 +441,6 @@ def test_start_app_stops_residual_process_first(monkeypatch):
     assert calls[1] == "start:com.delicloud.app.smartoffice"
 
 
-def test_punch_location_loop_handles_covering_result_page(monkeypatch):
-    """位置循环期间自动打卡结果页弹出盖住全屏：立刻识别关叉，绝不空转到 90 秒超时。
-
-    2026-12-31 第二账号实测故障形态：打卡页就绪后 App 自动打卡弹结果页，
-    dump 只返回最上层窗口 → RANGE_CANDIDATES 全部"消失" →
-    wait_any 空转 90 秒 → 误报「等待打卡窗口超时（90 秒）…经纬度」。
-    """
-    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
-    transitions = {
-        # 点叉 → 结果页关闭，露出打卡页
-        ("tap_ratio", signup.POPUP_CLOSE_X_RATIO, signup.POPUP_CLOSE_Y_RATIO): goto(
-            *PUNCH_PAGE
-        ),
-    }
-    device = ScriptedDevice(set(RESULT_PAGE), transitions)  # 全屏被结果页盖住
-    flow = _bare_flow()
-    assert flow._punch(device) == "success"
-    ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
-    assert len(ratio_taps) == 1
-
-
-def test_punch_location_loop_returns_already_marker(monkeypatch):
-    """位置循环期间先看到「已打卡」标记：直接略过该账号，不做任何操作。"""
-    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
-    device = ScriptedDevice({IN_RANGE, MINE_TAB, signup.ALREADY_PUNCHED})
-    flow = _bare_flow()
-    assert flow._punch(device) == "already"
-    assert device.calls == []
-
-
-def test_punch_debug_mode_skips_punch(monkeypatch):
-    """debug 模式：验证到打卡窗口即返回，不碰任何打卡相关操作。"""
-    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
-    device = ScriptedDevice(set(PUNCH_PAGE))
-    flow = _bare_flow(debug=True)
-    assert flow._punch(device) == "debug"
-    assert device.calls == []
-
-
-def test_already_punched_marker_skips_without_actions(monkeypatch):
-    """60 秒内没等到结果页、但页面有「已打卡」标记 → 标记已打卡并直接略过，不做任何操作。"""
-    device = ScriptedDevice({IN_RANGE, MINE_TAB, signup.ALREADY_PUNCHED})
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 0.3)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
-    flow = _bare_flow()
-    assert flow._wait_auto_punch(device) == "already"
-    assert device.calls == []  # 不点叉、不点任何按钮
-
-
-def test_auto_punch_wait_timeout_returns_unknown_without_failure(monkeypatch):
-    """60 秒内既无成功页也无已打卡标记：不操作、不报失败，返回 unknown 继续下一账号。"""
-    device = ScriptedDevice(set(PUNCH_PAGE))
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 0.3)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
-    flow = _bare_flow()
-    assert flow._wait_auto_punch(device) == "unknown"
-    assert device.calls == []
-
-
-def test_punch_returns_unknown_when_no_result_page(monkeypatch):
-    """打卡页停着不动、无自动打卡结果、也无已打卡标记 → 整轮不失败，账号仍算完成。"""
-    transitions = {
-        ("click", LOGIN_BUTTON): goto(*PUNCH_PAGE),
-        ("click", MINE_TAB): goto(SETTINGS_ITEM),
-        ("swipe",): lambda d: d.screen.add(LOGOUT_ITEM),
-        ("click", LOGOUT_ITEM): goto(CONFIRM_BUTTON),
-        ("click", CONFIRM_BUTTON): goto(*LOGIN_PAGE),
-    }
-    device, flow, account_events, _ = make_flow(
-        monkeypatch, set(LOGIN_PAGE), transitions
-    )
-    assert flow.run() is True
-    states = {p: s for p, s, _ in account_events}
-    assert states["13800001111"] == "done"
-    assert not any(c[0] == "tap_ratio" for c in device.calls)
-
-
-def test_auto_punch_seen_in_wait_home_counts_as_success(monkeypatch):
-    """登录后 App 直接弹结果页 → _wait_home 关叉并记成功，不再白等 60 秒。"""
-    device, flow, _, _ = make_flow(monkeypatch, set(LOGIN_PAGE), punch_transitions())
-    assert flow.run() is True
-    assert flow._auto_punch_seen is True
-
-
 def test_close_result_popup_skips_when_no_popup(monkeypatch):
     """弹窗标志不在屏上时绝不盲点坐标（误点三道杠进组织页 = 18:16 实测事故）。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
@@ -438,7 +452,7 @@ def test_close_result_popup_skips_when_no_popup(monkeypatch):
 
 
 def test_close_result_popup_taps_x_when_popup_present(monkeypatch):
-    """弹窗标志（打卡成功/考勤记录）在屏上：无文字关闭按钮 → 按坐标点叉。"""
+    """弹窗标志（打卡成功）在屏上：无文字关闭按钮 → 按坐标点叉。"""
     device = ScriptedDevice(set(RESULT_PAGE))
     flow = _bare_flow()
     handled = flow._close_result_popup(device)
@@ -450,28 +464,8 @@ def test_close_result_popup_taps_x_when_popup_present(monkeypatch):
     assert ratio_taps[0][2] == signup.POPUP_CLOSE_Y_RATIO
 
 
-def test_wait_auto_punch_catches_flash_result_page(monkeypatch):
-    """成功页零点几秒即消失：连续轮询必须抓到那一瞬并关叉。"""
-    device = ScriptedDevice(set(PUNCH_PAGE))
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 5.0)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
-    flow = _bare_flow()
-
-    def flash_popup():
-        device.screen.add(signup.POPUP_SUCCESS)
-        timer = threading.Timer(
-            0.5, lambda: device.screen.discard(signup.POPUP_SUCCESS)
-        )
-        timer.daemon = True
-        timer.start()
-
-    flash_popup()
-    assert flow._wait_auto_punch(device) == "success"
-    assert any(c[0] == "tap_ratio" for c in device.calls)  # 关叉确实执行了
-
-
-def test_wait_home_closes_blocking_result_popup(monkeypatch):
-    """换号后结果弹窗盖住打卡页：等待循环检测到标志文字就点叉，不再白等 60 秒。"""
+def test_watch_closes_blocking_result_popup(monkeypatch):
+    """换号后结果页盖住打卡页：等待循环检测到标志文字就点叉，不再白等。"""
     transitions = {
         ("click", LOGIN_BUTTON): goto(*RESULT_PAGE),
         ("tap_ratio", signup.POPUP_CLOSE_X_RATIO, signup.POPUP_CLOSE_Y_RATIO): goto(
@@ -497,10 +491,20 @@ def test_manual_punch_selectors_are_gone():
     """v1.6.0 起不再手动打卡：任何打卡按钮/确认按钮选择器都不应再存在于模块里。"""
     assert not hasattr(signup, "PUNCH_TEXTS")
     assert not hasattr(signup, "PUNCH_CONFIRM")
-    assert not hasattr(signup.SignupFlow, "_manual_punch")
+    assert not hasattr(signup, "_manual_punch")
+
+
+def test_result_judgment_constants_match_user_spec():
+    """用户定稿参数：停留判定约 20 秒、轮询高频、旧机制必须已删除。"""
+    assert 15 <= signup.NO_JUMP_STAY <= 30  # 约 20 秒不跳转即换号
+    assert signup.POLL <= 0.3  # 结果页可能一闪而过，轮询必须够密
+    assert not hasattr(signup, "ALREADY_PUNCHED")  # 打过卡后界面无"已打卡"文字
+    assert not hasattr(signup, "PUNCH_TIMEOUT")  # 90 秒位置循环已删除
 
 
 def test_debug_mode_skips_actual_punch(monkeypatch):
+    monkeypatch.setattr(signup, "DEBUG_WATCH_CEILING", 0.6)
+    monkeypatch.setattr(signup, "POLL", 0.05)
     transitions = {
         ("click", LOGIN_BUTTON): goto(*PUNCH_PAGE),
         ("click", MINE_TAB): goto(SETTINGS_ITEM),
@@ -519,89 +523,6 @@ def test_debug_mode_skips_actual_punch(monkeypatch):
     assert ("click", LOGIN_BUTTON) in device.calls
     assert ("location", 31.2, 121.4) in device.calls
     assert ("click", LOGOUT_ITEM) in device.calls
-
-
-def test_out_of_range_refreshes_until_in_range(monkeypatch):
-    transitions = punch_transitions()
-    # 改为：进入打卡页时"不在打卡位置内"，刷新两次后才进入范围
-    transitions[("click", LOGIN_BUTTON)] = goto(
-        OUT_RANGE, REFRESH_BUTTON, *PUNCH_PAGE[1:]
-    )
-
-    device = ScriptedDevice(set(LOGIN_PAGE), transitions)
-    monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 0.3)
-    monkeypatch.setattr(signup, "RESULT_POPUP_WAIT", 0.01)
-    state = {"refreshes": 0}
-    old_apply = device._apply
-
-    def apply(key):
-        old_apply(key)
-        if key == ("click", REFRESH_BUTTON):
-            state["refreshes"] += 1
-            if state["refreshes"] >= 2:
-                device.screen.discard(OUT_RANGE)
-                device.screen.add(IN_RANGE)
-
-    device._apply = apply
-    flow = SignupFlow(
-        serial="s",
-        emulator_path="C:/MuMu",
-        emulator_num="0",
-        users={"13800001111": "pw"},
-        location={"latitude": 45, "longitude": 45},
-        on_account=lambda *a: None,
-        on_run=lambda *a: None,
-    )
-    monkeypatch.setattr(signup, "create_device", lambda *a, **k: device)
-
-    assert flow.run() is True
-    assert state["refreshes"] >= 2
-
-
-def test_punch_window_timeout_marks_account_failed(monkeypatch):
-    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
-    monkeypatch.setattr(signup, "ENTER_HOME_TIMEOUT", 0.4)
-    # 打卡页状态文案始终不出现：等待超时
-    transitions = {
-        ("click", LOGIN_BUTTON): goto(MINE_TAB),
-    }
-    run_events: list[tuple] = []
-    _, flow, account_events, run_events = make_flow(
-        monkeypatch,
-        set(LOGIN_PAGE),
-        transitions,
-        run_events=run_events,
-        patch_punch_timeout=False,
-    )
-    ok = flow.run()
-
-    assert ok is False
-    assert account_events[-1][1] == "failed"
-    # 账号级失败不中止流程：以 finished 结束
-    assert run_events[-1][0] == "finished"
-
-
-def test_account_failure_continues_to_next_account(monkeypatch):
-    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 0.3)
-    monkeypatch.setattr(signup, "ENTER_HOME_TIMEOUT", 0.4)
-    monkeypatch.setattr(signup, "ENTER_LOGIN_TIMEOUT", 1)
-    transitions = {
-        ("click", LOGIN_BUTTON): goto(MINE_TAB),
-    }
-    users = {"13800001111": "pw", "13800002222": "pw"}
-    _, flow, account_events, _ = make_flow(
-        monkeypatch,
-        set(LOGIN_PAGE),
-        transitions,
-        users=users,
-        patch_punch_timeout=False,
-    )
-    ok = flow.run()
-
-    assert ok is False
-    states = {p: s for p, s, _ in account_events}
-    assert states["13800001111"] == "failed"
-    assert "13800002222" in states  # 第二个账号仍被尝试
 
 
 def test_stop_token_aborts_flow(monkeypatch):
@@ -689,7 +610,9 @@ def test_logout_click_lost_then_retry(monkeypatch):
 
 
 def test_login_click_lost_then_retry(monkeypatch):
-    """加固：登录点击被动画吞掉 → 以打卡页状态文案出现为准补点登录按钮。"""
+    """加固：登录点击被动画吞掉 → 离开登录页前反复补点登录按钮。"""
+    monkeypatch.setattr(signup, "DEBUG_WATCH_CEILING", 0.6)
+    monkeypatch.setattr(signup, "POLL", 0.05)
     transitions = punch_transitions()
     counter = {"n": 0}
 
@@ -909,9 +832,9 @@ def test_attendance_wait_clears_blocking_dialog(monkeypatch):
     assert all(state != "failed" for _, state, _ in account_events)
 
 
-def test_enter_home_timeout_is_a_budget_not_a_fixed_wait():
-    """等待打卡页的预算够宽（成功即返回，慢态不会误判超时）。"""
-    assert signup.ENTER_HOME_TIMEOUT >= 30
+def test_no_jump_stay_matches_user_spec():
+    """用户定稿：停在打卡页约 20 秒即换号，不长时间死等。"""
+    assert 15 <= signup.NO_JUMP_STAY <= 30
 
 
 def test_popup_selectors_do_not_lock_widget_class():
