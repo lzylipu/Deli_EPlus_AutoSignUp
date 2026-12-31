@@ -279,16 +279,68 @@ def test_auto_punch_wait_catches_late_result_page(monkeypatch):
 
 
 def test_auto_punch_close_popup_repeats_when_still_on_screen(monkeypatch):
-    """关叉后结果页仍在屏上（点歪/动画没结束）→ 立刻补点一次叉，绝不死等满窗口。"""
+    """关叉后结果页仍在屏上（点歪/动画没结束）→ 每 0.5s 复点叉直到消失或超时。"""
     device = ScriptedDevice(set(PUNCH_PAGE))
     device.screen.add(signup.POPUP_SUCCESS)  # 常驻不消失：模拟叉没点中
     monkeypatch.setattr(signup, "AUTO_PUNCH_WAIT", 5.0)
     monkeypatch.setattr(signup, "AUTO_PUNCH_POLL", 0.05)
+    monkeypatch.setattr(signup, "RESULT_CLOSE_TIMEOUT", 0.2)
     flow = _bare_flow()
 
     assert flow._wait_auto_punch(device) == "success"
     ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
-    assert len(ratio_taps) == 2  # 第一叉 + 补叉
+    assert len(ratio_taps) == 2  # 第一叉 + 复检补叉
+
+
+def test_wait_result_popup_closed_repeats_tap_until_gone(monkeypatch):
+    """结果页点叉后过一会儿才消失：复点叉直到「打卡成功」不在屏为止。"""
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    monkeypatch.setattr(signup, "RESULT_CLOSE_TIMEOUT", 5.0)
+    flow = _bare_flow()
+    # 第 2 次 tap_ratio 后叉才生效（模拟关闭动画/首次点歪）
+    state = {"taps": 0}
+    old = device._apply
+
+    def apply(key):
+        old(key)
+        if key[0] == "tap_ratio":
+            state["taps"] += 1
+            if state["taps"] >= 2:
+                device.screen.discard(signup.POPUP_SUCCESS)
+
+    device._apply = apply
+    device.screen.add(signup.POPUP_SUCCESS)
+    flow._wait_result_popup_closed(device)
+    assert state["taps"] == 2
+    assert not any(device.exists(m) for m in signup.POPUP_MARKERS)
+
+
+def test_start_app_stops_residual_process_first(monkeypatch):
+    """第二账号冷启动：start_app 必须先 app_stop 结束上一账号的残留进程。"""
+    from deli_eplus.device import base as device_base
+
+    calls: list[str] = []
+
+    class FakeU2:
+        def app_stop(self, pkg):
+            calls.append(f"stop:{pkg}")
+
+        def app_start(self, pkg):
+            calls.append(f"start:{pkg}")
+
+        def app_wait(self, pkg, timeout=5, front=True):
+            calls.append(f"wait:{pkg}")
+            return True
+
+    dev = device_base.AndroidDevice("s")
+    dev._u2 = FakeU2()
+
+    import logging
+
+    dev._log = logging.getLogger("device")
+    dev.start_app("com.delicloud.app.smartoffice")
+    assert calls[0] == "stop:com.delicloud.app.smartoffice"
+    assert calls[1] == "start:com.delicloud.app.smartoffice"
 
 
 def test_already_punched_marker_skips_without_actions(monkeypatch):

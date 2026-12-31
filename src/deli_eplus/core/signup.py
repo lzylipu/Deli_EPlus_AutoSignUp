@@ -138,6 +138,7 @@ AUTO_PUNCH_POLL = 0.2  # 结果页轮询间隔（成功页可能一闪而过，�
 # 结果页截图（1080x1920 实测）：✕ 中心 ≈ (87,161)，即 x/1080≈0.080、y/1920≈0.084
 POPUP_CLOSE_X_RATIO = 0.080  # 相对屏幕宽的比例
 POPUP_CLOSE_Y_RATIO = 0.084  # 相对屏幕高的比例
+RESULT_CLOSE_TIMEOUT = 6.0  # 点叉后等结果页消失的时限（每 0.5s 复点一次叉）
 
 
 class SignupFlow:
@@ -490,10 +491,7 @@ class SignupFlow:
                 if any(device.exists(m) for m in POPUP_MARKERS):
                     self._log.info("识别到打卡成功结果页，点叉关闭")
                     self._close_result_popup(device)
-                    time.sleep(0.8)  # 关闭动画
-                    if any(device.exists(m) for m in POPUP_MARKERS):
-                        self._log.info("结果页仍在屏上，补点一次左上角叉")
-                        self._close_result_popup(device)
+                    self._wait_result_popup_closed(device)
                     return "success"
                 if any(device.exists(m) for m in ALREADY_PUNCHED_MARKERS):
                     self._log.info("识别到已打卡标记（本日已打过卡）")
@@ -538,6 +536,26 @@ class SignupFlow:
             POPUP_CLOSE_Y_RATIO,
         )
         return True
+
+    def _wait_result_popup_closed(self, device: AndroidDevice) -> None:
+        """点叉后等结果页真正消失：每 0.5 秒复点一次叉，最多 6 秒。
+
+        关闭动画/点歪都可能让第一叉无效——不能只补一叉就交差，
+        必须等「打卡成功」从屏上消失才算关掉，否则下一阶段全错。
+        """
+        deadline = time.monotonic() + RESULT_CLOSE_TIMEOUT
+        while time.monotonic() < deadline:
+            self._check_stop()
+            if not any(device.exists(m) for m in POPUP_MARKERS):
+                self._log.info("结果页已关闭")
+                return
+            self._log.info("结果页仍在屏上，补点左上角叉")
+            try:
+                self._close_result_popup(device)
+            except DeviceError as e:
+                self._log.debug("补叉失败（忽略）: %s", e)
+            time.sleep(0.5)
+        self._log.warning("结果页 6 秒内未能关闭（叉可能失效），继续后续流程")
 
     def _logout(self, device: AndroidDevice) -> None:
         """退出当前账号。

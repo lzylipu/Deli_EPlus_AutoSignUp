@@ -66,6 +66,7 @@ class FakeU2:
         self.typed: list[str] = []
         self.swipes: list[tuple] = []
         self.started: list[str] = []
+        self.stopped: list[str] = []
         self.app_wait_result = True
         self.app_start_error: Exception | None = None
 
@@ -80,6 +81,9 @@ class FakeU2:
 
     def swipe(self, x1, y1, x2, y2, duration=0.2):
         self.swipes.append((x1, y1, x2, y2, duration))
+
+    def app_stop(self, package):
+        self.stopped.append(package)
 
     def app_start(self, package):
         if self.app_start_error:
@@ -296,6 +300,7 @@ def test_wait_gone_true_and_false(device, store):
 def test_start_app_success(device, store):
     device.start_app("com.example", timeout=5)
     assert store.started == ["com.example"]
+    assert store.stopped == ["com.example"]  # 先 app_stop 结束残留进程再启动
 
 
 def test_start_app_not_installed_fails_fast(device, store):

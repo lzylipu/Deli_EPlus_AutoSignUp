@@ -150,7 +150,13 @@ class AndroidDevice:
     # ---------- 应用 ----------
 
     def start_app(self, package: str, timeout: float = 30) -> None:
-        """启动应用并确认到达前台；未安装等永久性错误立即失败，瞬态错误重试。"""
+        """启动应用并确认到达前台；未安装等永久性错误立即失败，瞬态错误重试。
+
+        上一账号的登录态还挂在 App 里时，app_start 只把它切回前台、停在原页面
+        （比如上一账号没关掉的打卡成功页），主流程会从残留页面继续走而错乱
+        （2026-12-31 实测：第二账号卡在结果页上超时失败）。所以每次都先
+        app_stop 结束残留进程，保证冷启动从登录页开始。
+        """
         device = self._require_connected()
         from uiautomator2.exceptions import AppNotFoundError
 
@@ -161,7 +167,10 @@ class AndroidDevice:
             self._check_stop()
             attempt += 1
             try:
-                self._log.debug("第 %d 次尝试启动应用: %s", attempt, package)
+                self._log.debug(
+                    "第 %d 次尝试启动应用: %s（先结束残留进程）", attempt, package
+                )
+                device.app_stop(package)
                 device.app_start(package)
                 if device.app_wait(package, timeout=5, front=True):
                     self._log.info("应用已启动: %s（第 %d 次尝试）", package, attempt)
@@ -226,12 +235,20 @@ class AndroidDevice:
         return self._wait_for(selectors, timeout=timeout, poll=poll)
 
     def exists(self, selector: Selector) -> bool:
-        """即时检查元素是否在当前界面上（一次 dump，不等待）。"""
+        """即时检查元素是否在当前界面上（一次 dump，不等待）。
+
+        dump 只返回**最上层窗口**：结果页盖在打卡页上时，打卡页的控件全部
+        "消失"。为了拿到真实的导航结构，这里做两次 dump，两层里有任何一层
+        命中即算存在——避免只 dump 到上层弹窗而漏掉下层页面（也漏掉上层）。
+        """
         device = self._require_connected()
-        try:
-            return bool(device.xpath(selector).exists)
-        except Exception as e:
-            raise DeviceConnectionError(f"查询界面失败: {e!r}") from e
+        for _ in range(2):
+            try:
+                if bool(device.xpath(selector).exists):
+                    return True
+            except Exception as e:
+                raise DeviceConnectionError(f"查询界面失败: {e!r}") from e
+        return False
 
     def wait_gone(
         self, selector: Selector, timeout: float = 15, poll: float = 0.5
