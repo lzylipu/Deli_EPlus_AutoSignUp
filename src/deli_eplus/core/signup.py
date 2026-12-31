@@ -383,6 +383,7 @@ class SignupFlow:
                     self._log.info("打卡页被结果弹窗盖住，先关闭它")
                     self._auto_punch_seen = True
                     self._close_result_popup(device)
+                    self._wait_result_popup_closed(device)
             except DeviceError as e:
                 self._log.debug("结果弹窗检测失败（忽略）: %s", e)
             try:
@@ -404,6 +405,24 @@ class SignupFlow:
         last_inject = 0.0
         while True:
             self._check_stop()
+            # 自动打卡结果页可能在打卡页就绪前后任意时刻弹出并盖住全屏：
+            # dump 只返回最上层窗口，一挡 RANGE_CANDIDATES 就全部"消失"，
+            # 下面的 wait_any 会空转到 90 秒误报「等待打卡窗口超时」（2026-12-31
+            # 第二账号实测：自动打卡成功页一直开着，脚本在位置循环里死等）。
+            # 所以每轮先看结果页/已打卡标记，看到即处理并返回。
+            try:
+                if any(device.exists(m) for m in POPUP_MARKERS):
+                    self._log.info("打卡页就绪期间弹出打卡成功结果页，点叉关闭")
+                    self._close_result_popup(device)
+                    self._wait_result_popup_closed(device)
+                    return "success"
+                if any(device.exists(m) for m in ALREADY_PUNCHED_MARKERS):
+                    self._log.info("识别到已打卡标记（本日已打过卡），略过该账号")
+                    return "already"
+            except StopRequested:
+                raise
+            except DeviceError as e:
+                self._log.debug("结果页/已打卡探测失败（忽略，重试）: %s", e)
             try:
                 index, _ = device.wait_any(RANGE_CANDIDATES, timeout=2.0, poll=0.4)
             except ElementTimeoutError as e:

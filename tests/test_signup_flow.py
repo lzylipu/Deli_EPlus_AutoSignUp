@@ -343,6 +343,45 @@ def test_start_app_stops_residual_process_first(monkeypatch):
     assert calls[1] == "start:com.delicloud.app.smartoffice"
 
 
+def test_punch_location_loop_handles_covering_result_page(monkeypatch):
+    """位置循环期间自动打卡结果页弹出盖住全屏：立刻识别关叉，绝不空转到 90 秒超时。
+
+    2026-12-31 第二账号实测故障形态：打卡页就绪后 App 自动打卡弹结果页，
+    dump 只返回最上层窗口 → RANGE_CANDIDATES 全部"消失" →
+    wait_any 空转 90 秒 → 误报「等待打卡窗口超时（90 秒）…经纬度」。
+    """
+    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
+    transitions = {
+        # 点叉 → 结果页关闭，露出打卡页
+        ("tap_ratio", signup.POPUP_CLOSE_X_RATIO, signup.POPUP_CLOSE_Y_RATIO): goto(
+            *PUNCH_PAGE
+        ),
+    }
+    device = ScriptedDevice(set(RESULT_PAGE), transitions)  # 全屏被结果页盖住
+    flow = _bare_flow()
+    assert flow._punch(device) == "success"
+    ratio_taps = [c for c in device.calls if c[0] == "tap_ratio"]
+    assert len(ratio_taps) == 1
+
+
+def test_punch_location_loop_returns_already_marker(monkeypatch):
+    """位置循环期间先看到「已打卡」标记：直接略过该账号，不做任何操作。"""
+    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
+    device = ScriptedDevice({IN_RANGE, MINE_TAB, signup.ALREADY_PUNCHED})
+    flow = _bare_flow()
+    assert flow._punch(device) == "already"
+    assert device.calls == []
+
+
+def test_punch_debug_mode_skips_punch(monkeypatch):
+    """debug 模式：验证到打卡窗口即返回，不碰任何打卡相关操作。"""
+    monkeypatch.setattr(signup, "PUNCH_TIMEOUT", 30)
+    device = ScriptedDevice(set(PUNCH_PAGE))
+    flow = _bare_flow(debug=True)
+    assert flow._punch(device) == "debug"
+    assert device.calls == []
+
+
 def test_already_punched_marker_skips_without_actions(monkeypatch):
     """60 秒内没等到结果页、但页面有「已打卡」标记 → 标记已打卡并直接略过，不做任何操作。"""
     device = ScriptedDevice({IN_RANGE, MINE_TAB, signup.ALREADY_PUNCHED})
