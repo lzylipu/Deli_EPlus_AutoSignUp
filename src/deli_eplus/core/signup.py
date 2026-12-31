@@ -115,8 +115,16 @@ ALREADY_PUNCHED_MARKERS = (ALREADY_PUNCHED,)
 
 # 登录页候选：广告(跳过) / 已登录(我的) / 目标(登录)
 LAUNCH_CANDIDATES = (SKIP_AD, MINE_TAB, LOGIN_BUTTON)
-# 打卡页判定：登录后直接就在打卡页（本单位 App 版本无「智能考勤」中间页）
-HOME_CANDIDATES = (IN_RANGE, IN_RANGE_V2, OUT_RANGE, GETTING_LOCATION)
+# 打卡页判定：登录后直接就在打卡页（本单位 App 版本无「智能考勤」中间页）。
+# 除四种状态文案外，再加上打卡页独有的卡片标题（用户截图 1：今日考勤 /
+# 我的考勤记录）——状态文案可能短暂不渲染，卡片标题一定在，识别更稳。
+PUNCH_CARD_TITLES = (_text("今日考勤"), _text("我的考勤记录"))
+HOME_CANDIDATES = (
+    IN_RANGE,
+    IN_RANGE_V2,
+    OUT_RANGE,
+    GETTING_LOCATION,
+) + PUNCH_CARD_TITLES
 # 考勤页候选：在内 / 在外 / 仍在定位中（定位中触发重新注入虚拟定位）
 RANGE_CANDIDATES = (IN_RANGE, OUT_RANGE, GETTING_LOCATION)
 
@@ -317,40 +325,33 @@ class SignupFlow:
         device.type_text(PHONE_INPUT, phone)
         device.type_text(PASSWORD_INPUT, password)
         # 登录点击可能被切换动画吞掉：不再以「同意并继续」为成功标志（本单位
-        # App 登录后没有该弹窗、也没有「智能考勤」中间页），以主页任一状态
-        # 文案出现为准（已在打卡/不在打卡/定位中/「我的」tab）。注意不能等
-        # 单个选择器——主页首屏常显示「打卡位置内/不在打卡」而非「已在打卡」，
-        # 等错判据会白等满预算（2026-12-30 19:29 实测）。主页渲染慢时超时
-        # 不报错，交给 _wait_home 的 60 秒预算继续等。
+        # App 登录后没有该弹窗、也没有「智能考勤」中间页）。这里只负责把
+        # 「同意并继续」等遮挡弹窗点掉，页面识别统一交给 _wait_home 的
+        # 状态机——它每轮先认页面（登录页/打卡页/结果页）再动作，
+        # 主页渲染慢也不在本阶段误报。
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             self._check_stop()
             self._dismiss_popup(device)
-            if any(device.exists(s) for s in (*HOME_CANDIDATES, MINE_TAB)):
-                self._log.info("主页已出现")
+            # 还在登录页 = 点击没生效，补点登录按钮；一旦离开登录页
+            # （打卡页/结果页/已打卡页）立刻收工，页面识别统一交给 _wait_home
+            if device.exists(LOGIN_BUTTON):
+                try:
+                    device.click(LOGIN_BUTTON, timeout=2.0)
+                except (ElementTimeoutError, DeviceError) as e:
+                    self._log.debug("补点登录按钮失败（忽略）: %s", e)
+            else:
                 break
-            # 结果页盖在主页上（换号后 App 直接弹「打卡成功」）：主页已在底下，
-            # 不必干等，交给 _wait_home 的弹窗处理关掉它
-            if any(device.exists(m) for m in POPUP_MARKERS):
-                self._log.info("结果页已盖住主页，交给弹窗处理")
-                break
-            try:
-                device.click(LOGIN_BUTTON, timeout=2.0)
-            except ElementTimeoutError:
-                pass
-            except DeviceError as e:
-                self._log.debug("补点登录按钮失败（忽略）: %s", e)
             time.sleep(0.3)
-        else:
-            self._log.info("登录后 30 秒主页标志未出现，继续等待（_wait_home 兜底）…")
 
         # 主页一出现立刻注入虚拟定位——必须在 App 发起首次定位请求之前
         # （2026-12-30 实测：注入晚了 App 已按真实位置取过一次，页面停在
         # 「不在打卡」，点刷新也未必拉回来）
         self._inject_location(device)
 
-        # 等打卡页就绪（四种状态文案任一在屏）。期间可能冒出权限/公告弹窗
-        # （dump 只返回最上层窗口），每轮先清遮挡弹窗。
+        # 统一页面状态机：等打卡页就绪 → 等自动打卡结果 → 关叉标记成功。
+        # 每轮先识别当前页面（登录页/打卡页/打卡成功页/已打卡），任何阶段
+        # 弹出的结果页都能被认出并正确处理，不再各阶段各认各的字。
         self._wait_home(device)
         self._punch(device)
         self._logout(device)
@@ -365,27 +366,36 @@ class SignupFlow:
             self._log.warning("虚拟定位注入失败（继续，等打卡页内重试）: %s", e)
 
     def _wait_home(self, device: AndroidDevice) -> None:
-        """登录后等待打卡页出现（放弃原「智能考勤」中间页判定）。
+        """登录后等待打卡页出现（统一页面识别状态机的第一段）。
 
-        打卡页四种状态任一出现即算就绪（在内/位置内/在外/定位中——
-        定位中交给 _punch 里的重新注入逻辑处理）。等待期间每轮先清
-        遮挡弹窗：dump 只返回最上层窗口，弹窗一挡底层控件整体消失。
+        每轮先认页面、再动作，判断顺序固定（结果页优先级最高）：
+        1. 「打卡成功」结果页在屏 → 关叉复检 → 记 _auto_punch_seen；
+        2. 「已打卡」标记在屏 → 同样算自动打卡已完成（本日已打过）；
+        3. 打卡页任一标志（状态文案 / 今日考勤 / 我的考勤记录 / 我的 tab）
+           → 打卡页就绪，返回。
+        结果页/已打卡可能在打卡页渲染之前弹出——先认页面文字再动作，
+        不漏任何一种弹出时机（2026-12-31 两账号实测）。
         """
         self._log.info("等待打卡页出现（跳过智能考勤中间页）…")
         deadline = time.monotonic() + ENTER_HOME_TIMEOUT
         while True:
             self._check_stop()
             self._dismiss_popup(device)
-            # 换号登录后 App 可能直接弹「打卡成功」结果页盖住打卡页——
-            # 结果页不在 HOME_CANDIDATES 里，不处理会白等 60 秒（18:17 实测事故）
             try:
                 if any(device.exists(m) for m in POPUP_MARKERS):
-                    self._log.info("打卡页被结果弹窗盖住，先关闭它")
+                    self._log.info("识别到打卡成功结果页（打卡页出现前），先关闭它")
                     self._auto_punch_seen = True
                     self._close_result_popup(device)
                     self._wait_result_popup_closed(device)
+                    continue
+                if any(device.exists(m) for m in ALREADY_PUNCHED_MARKERS):
+                    self._log.info("识别到已打卡标记（打卡页出现前）")
+                    self._auto_punch_seen = True
+                    # 已打卡标记在打卡页/详情页上，关掉遮挡弹窗后即可进入打卡阶段
+                    self._dismiss_popup(device)
+                    continue
             except DeviceError as e:
-                self._log.debug("结果弹窗检测失败（忽略）: %s", e)
+                self._log.debug("结果页/已打卡探测失败（忽略，重试）: %s", e)
             try:
                 device.wait_any(HOME_CANDIDATES, timeout=2.0, poll=0.5)
                 self._log.info("打卡页已就绪")
@@ -395,7 +405,7 @@ class SignupFlow:
             if time.monotonic() > deadline:
                 raise DeviceError(
                     f"登录后 {ENTER_HOME_TIMEOUT} 秒内未见打卡页"
-                    "（已在打卡/不在打卡/定位中均未出现）：请人工确认 App 界面"
+                    "（状态文案/今日考勤/考勤记录均未出现）：请人工确认 App 界面"
                 )
 
     def _punch(self, device: AndroidDevice) -> str:
@@ -465,17 +475,15 @@ class SignupFlow:
             self._log.success("调试模式：已验证到打卡窗口，跳过实际打卡")
             return "debug"
 
-        # 进打卡页时就已经抓到过「打卡成功」结果页（登录后 App 直接弹的）：
-        # 那时已经关叉处理过，这里直接算成功，不再等。
+        # === 只等自动打卡（用户定稿 2026-12-31） ===
+        # 本程序不再手动点打卡按钮（重复打卡会污染考勤记录）。
+        # 打卡页就绪前后都可能弹出结果页：无论哪个时机，_wait_home 和
+        # 位置循环里都已经把「打卡成功」页关掉并记了 _auto_punch_seen；
+        # 这里只负责打卡页就绪后到点自动打卡的等待窗口。
         if self._auto_punch_seen:
-            self._log.success("打卡成功（进打卡页时已识别并关闭打卡成功页）")
+            self._log.success("打卡成功（页面识别阶段已确认打卡成功页/已打卡标记）")
             return "success"
 
-        # === 只等自动打卡（用户定稿 2026-12-31） ===
-        # 本程序不再手动点打卡按钮（重复打卡会污染考勤记录）：
-        # 打卡页就绪后等 App 自己打卡 → 轮询结果页最长 60 秒；
-        # 抓到「打卡成功」→ 关叉 → 成功；抓到「已打卡」标记 → 略过；
-        # 都没有 → 什么都不做，继续下一账号（不猜测、不误报失败）。
         self._log.info("等待 App 自动打卡结果页（不手动打卡）…")
         time.sleep(RESULT_POPUP_WAIT)
         result = self._wait_auto_punch(device)
